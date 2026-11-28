@@ -1,0 +1,14 @@
+# 팀원 저장소(RE2031/aut_driving)에서는 이 파일이 비어 있어 임시로 주석 처리함.
+# 다시 사용하려면 아래 주석을 해제할 것.
+#
+# tln_inference:
+#   ros__parameters:
+#     enabled: false
+#
+# ftg_controller:
+#   ros__parameters:
+#     enabled: false
+#
+# ofc_joy_controller:
+#   ros__parameters:
+#     enabled: true
