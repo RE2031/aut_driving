@@ -18,7 +18,8 @@ import types
 import numpy as np
 import yaml
 
-WS = '/home/misys/forza_ws/race_stack'
+# race_stack 워크스페이스 경로. 이 파일 위치(race_stack/src/<pkg>/tools/)에서 찾고, TSPC_WS 환경 변수로 바꿀 수 있다.
+WS = os.environ.get('TSPC_WS', os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..')))
 MAP_DIR = f'{WS}/stack_master/maps/berlin'
 SIM_PARAMS = f'{WS}/stack_master/config/SIM/sim_params.yaml'
 RM_PARAMS = f'{WS}/utilities/nodes/race_manager/config/race_manager_params.yaml'

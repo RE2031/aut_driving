@@ -196,6 +196,7 @@ class MPCNode(Node):
 
         self.build_raceline_geometry()
         self.speed_profile = self.limit_speed_profile(self.speed_profile, np.abs(self.waypoints[:, 4]))
+        self.apply_line_speed_cap()
         self.get_logger().info(
             f"Speed profile: max {self.speed_profile.max():.2f} m/s, min {self.speed_profile.min():.2f} m/s, "
             f"est. lap {np.sum(self.seg_len / np.maximum(self.speed_profile, 0.1)):.2f} s")
@@ -260,6 +261,7 @@ class MPCNode(Node):
         # "path": 계획 경로를 먼저 검사하고 막혔을 때만 fan 후보 사용 / "fan": 항상 상수 조향 후보 검사
         self.safety_mode = str(gp("safety_mode")).lower()
         self.safety_check_t = float(gp("safety_check_time"))
+        self.safety_brake_dist = bool(gp("safety_check_brake_distance"))
         self.smooth_passes = max(int(gp("plan_smooth_passes")), 0)
         self.replan_reset = float(gp("replan_reset_distance"))
         self.planner = str(gp("planner")).lower()
@@ -354,6 +356,22 @@ class MPCNode(Node):
                 a, b = (i - 1) % n, i % n
                 v[a] = min(v[a], math.sqrt(v[b] ** 2 + 2.0 * self.dec_max * ds[a]))
         return np.clip(v, self.settings.min_speed, self.settings.max_speed)
+
+    def apply_line_speed_cap(self):
+        """
+        결승선(레이스라인 s=0) 통과 속도를 line_speed_cap 이하로 제한한다 (0 이하면 사용 안 함).
+        race_manager 는 랩마다 장애물을 결승선 exclusion_ahead(5 m) 앞부터 새로 놓는다.
+        고속으로 선을 지나면 바로 앞에 장애물이 갑자기 생겨 감속과 회피가 늦는다.
+        선 앞쪽 감속은 limit_speed_profile 의 감속 패스가 만든다.
+        """
+        cap = float(self.get_parameter("line_speed_cap").value)
+        if cap <= 0.0:
+            return
+        half = float(self.get_parameter("line_speed_cap_half_length").value)
+        near_line = (self.s < half) | (self.s > self.track_length - half)
+        self.speed_profile[near_line] = np.minimum(self.speed_profile[near_line], cap)
+        self.speed_profile = self.limit_speed_profile(self.speed_profile, np.abs(self.waypoints[:, 4]))
+        self.get_logger().info(f"Line speed cap {cap:.2f} m/s within ±{half:.2f} m of the start/finish line")
 
     # -----------------------------------------------------------
     # Callbacks
@@ -1104,12 +1122,22 @@ class MPCNode(Node):
         v_i = np.minimum(path['v_prof'], np.sqrt(ay / np.maximum(np.abs(kappa), 1e-4)))
         return float(np.min(np.sqrt(v_i ** 2 + 2.0 * self.dec_max * path['cum'])))
 
+    def safety_check_distance(self):
+        """
+        안전층이 검사하는 앞쪽 거리 [m]: max(v*safety_check_time, 제동거리) + 0.5 m.
+        제동거리 v^2 / (2*speed_dec_max) 를 포함해야 충돌을 감지한 뒤 멈출 수 있다.
+        (v*0.4 s 만으로는 약 6.6 m/s 이상에서 검사 거리가 제동거리보다 짧다)
+        """
+        v = max(self.current_speed, 0.0)
+        brake = v * v / (2.0 * self.dec_max) if (self.safety_brake_dist and self.dec_max > 0.0) else 0.0
+        return max(v * self.safety_check_t, brake) + 0.5
+
     def path_collides(self, path):
-        """활성 경로의 앞쪽 (v*safety_check_time + 0.5 m) 이 LiDAR 점과 collision_radius 이내로 지나가는지."""
+        """활성 경로의 앞쪽 safety_check_distance() 구간이 LiDAR 점과 collision_radius 이내로 지나가는지."""
         pts = self.lidar_local
         if pts.shape[0] == 0:
             return False
-        dist = max(self.current_speed, 0.0) * self.safety_check_t + 0.5
+        dist = self.safety_check_distance()
         m = path['cum'] <= dist
         m[0] = False
         if not np.any(m):
@@ -1294,6 +1322,8 @@ class MPCNode(Node):
         dp("trajectory_key", "global_traj_wpnts_iqp")
         dp("candidate_speed", 3.0)
         dp("speed_scale", 1.0)
+        dp("line_speed_cap", 0.0)
+        dp("line_speed_cap_half_length", 0.5)
         dp("use_csv_speed", True)
 
         # 후보 경로(fan) 시뮬레이션
@@ -1342,6 +1372,7 @@ class MPCNode(Node):
         dp("safety_min_rollout_speed", 0.3)
         dp("safety_mode", "fan")
         dp("safety_check_time", 0.4)
+        dp("safety_check_brake_distance", True)
         dp("plan_smooth_passes", 3)
         dp("replan_reset_distance", 0.0)
         dp("planner", "dp")

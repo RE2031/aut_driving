@@ -125,6 +125,9 @@ tspc_node:
     # 후보 충돌 반경 = veh_width/2 + collision_margin.
     # DP 최소 여유(veh_width/2 + avoid_min_clearance)보다 작아야 회피 경로가 막히지 않습니다.
     collision_margin: 0.03
+    # 안전층 검사 거리에 제동거리 v^2/(2*speed_dec_max)를 포함할지 여부.
+    # false면 v*safety_check_time + 0.5 m만 검사해, 고속(약 6.6 m/s 이상)에서는 감지 후 멈출 수 없습니다.
+    safety_check_brake_distance: true
     # 롤아웃 최소 속도 [m/s]. 정지 상태에서 가까운 구간만 검사해 정지 데드락을 막습니다.
     safety_min_rollout_speed: 0.3
     # 시각화용 여유 거리 상한 [m]
