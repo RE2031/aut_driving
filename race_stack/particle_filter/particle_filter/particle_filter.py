@@ -84,6 +84,14 @@ class ParticleFiler(Node):
         self.declare_parameter('motion_dispersion_x')
         self.declare_parameter('motion_dispersion_y')
         self.declare_parameter('motion_dispersion_theta')
+        # Motion-proportional noise: std = base + k * |motion this step|. Odometry error
+        # grows with distance driven and angle turned, not with how often the filter runs,
+        # so this keeps the spread meaningful at any update rate and absorbs extra
+        # odom/IMU noise (unknown until demo day) without inflating it when parked.
+        self.declare_parameter('motion_dispersion_x_per_m', 0.0)
+        self.declare_parameter('motion_dispersion_y_per_m', 0.0)
+        self.declare_parameter('motion_dispersion_theta_per_rad', 0.0)
+        self.declare_parameter('motion_dispersion_theta_per_m', 0.0)
         self.declare_parameter('scan_topic')
         # true: one MCL step per scan, with odometry interpolated to the scan stamp.
         # false: original behaviour, one step per odometry message using whatever scan
@@ -116,6 +124,10 @@ class ParticleFiler(Node):
         self.MOTION_DISPERSION_X     = self.get_parameter('motion_dispersion_x').value
         self.MOTION_DISPERSION_Y     = self.get_parameter('motion_dispersion_y').value
         self.MOTION_DISPERSION_THETA = self.get_parameter('motion_dispersion_theta').value
+        self.MOTION_K_X = self.get_parameter('motion_dispersion_x_per_m').value
+        self.MOTION_K_Y = self.get_parameter('motion_dispersion_y_per_m').value
+        self.MOTION_K_TH_ROT = self.get_parameter('motion_dispersion_theta_per_rad').value
+        self.MOTION_K_TH_TRANS = self.get_parameter('motion_dispersion_theta_per_m').value
         
         # various data containers used in the MCL algorithm
         self.MAX_RANGE_PX = None
@@ -573,9 +585,21 @@ class ParticleFiler(Node):
         self.local_deltas[:,2] = action[2]
 
         proposal_dist[:,:] += self.local_deltas
-        proposal_dist[:,0] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_X,size=self.MAX_PARTICLES)
-        proposal_dist[:,1] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_Y,size=self.MAX_PARTICLES)
-        proposal_dist[:,2] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_THETA,size=self.MAX_PARTICLES)
+
+        dist = float(np.hypot(action[0], action[1]))
+        rot = float(abs(action[2]))
+        sx = self.MOTION_DISPERSION_X + self.MOTION_K_X * dist
+        sy = self.MOTION_DISPERSION_Y + self.MOTION_K_Y * dist
+        sth = (self.MOTION_DISPERSION_THETA + self.MOTION_K_TH_ROT * rot
+               + self.MOTION_K_TH_TRANS * dist)
+        # noise in each particle's own frame (forward / sideways), as odometry errs
+        nx = np.random.normal(0.0, sx, size=self.MAX_PARTICLES)
+        ny = np.random.normal(0.0, sy, size=self.MAX_PARTICLES)
+        proposal_dist[:,0] += cosines * nx - sines * ny
+        proposal_dist[:,1] += sines * nx + cosines * ny
+        proposal_dist[:,2] += np.random.normal(0.0, sth, size=self.MAX_PARTICLES)
+        # keep headings in [-pi, pi) so they can be averaged and compared
+        proposal_dist[:,2] = np.mod(proposal_dist[:,2] + np.pi, 2.0 * np.pi) - np.pi
 
     def sensor_model(self, proposal_dist, obs, weights):
         '''
@@ -750,8 +774,14 @@ class ParticleFiler(Node):
         self.particles = proposal_distribution
     
     def expected_pose(self):
-        # returns the expected value of the pose given the particle distribution
-        return np.dot(self.particles.transpose(), self.weights)
+        '''Weighted mean pose. Heading uses the circular mean: an arithmetic mean of
+        particles at +179 and -179 deg would point the car backwards (0 deg).'''
+        w = self.weights
+        x = np.dot(self.particles[:, 0], w)
+        y = np.dot(self.particles[:, 1], w)
+        th = np.arctan2(np.dot(np.sin(self.particles[:, 2]), w),
+                        np.dot(np.cos(self.particles[:, 2]), w))
+        return np.array([x, y, th])
 
     def update(self):
         '''
