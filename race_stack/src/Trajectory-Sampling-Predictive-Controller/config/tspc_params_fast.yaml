@@ -136,6 +136,11 @@ tspc_node:
     speed_lookahead_time: 0.2
     # 실제 스택 지연(odom 14ms + 처리 6ms + 적용 ~10ms)을 보상: 이 시간만큼 앞의 자세로 조향 계산
     steer_lookahead_time: 0.04
+    # 지연 보상에 쓰는 yaw rate: measured = EKF 측정값 (command = 직전 조향 명령으로 예측하면
+    # 그 명령이 다시 heading 오차로 들어와 고속에서 조향이 매 주기 좌우로 뒤집힌다)
+    steer_predict_yaw_rate: measured
+    # Stanley 기준점을 가장 가까운 경로 '점'이 아니라 경로 '위'의 투영점으로 (heading 계단 제거)
+    stanley_interpolate: true
     speed_ay_max: 8.0
     safety_mode: "path"
     avoid_speed: 1.5

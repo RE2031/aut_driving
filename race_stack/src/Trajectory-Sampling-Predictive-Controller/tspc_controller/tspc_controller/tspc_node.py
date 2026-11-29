@@ -239,6 +239,7 @@ class MPCNode(Node):
         self.kappa_preview_t = float(gp("kappa_preview_time"))
         self.steer_lookahead_t = float(gp("steer_lookahead_time"))
         self.steer_predict_source = str(gp("steer_predict_yaw_rate")).lower()
+        self.stanley_interpolate = bool(gp("stanley_interpolate"))
         self.speed_lookahead_t = float(gp("speed_lookahead_time"))
         self.avoid_lookahead = float(gp("avoid_lookahead_distance"))
         self.avoid_lookahead_gain = float(gp("avoid_lookahead_speed_gain"))
@@ -1268,10 +1269,17 @@ class MPCNode(Node):
 
         psi, kappa = self.path_heading_curvature(path)
         j = int(np.argmin((path['x'] - fx) ** 2 + (path['y'] - fy) ** 2))
-        e = (-(fx - path['x'][j]) * math.sin(psi[j]) + (fy - path['y'][j]) * math.cos(psi[j]))  # 왼쪽 +
-        head_err = self.normalize_angle(yaw_p - psi[j])
+        if self.stanley_interpolate and len(psi) >= 2:
+            # Reference = the closest point ON the path, not the closest path vertex.
+            # Snapping to the vertex makes psi_ref a staircase (one step of kappa*ds per
+            # vertex, ~1-4 deg here) that the heading term turns into steering jumps.
+            px, py, psi_ref, cum_ref = self.project_on_path(path, psi, j, fx, fy)
+        else:
+            px, py, psi_ref, cum_ref = path['x'][j], path['y'][j], psi[j], path['cum'][j]
+        e = (-(fx - px) * math.sin(psi_ref) + (fy - py) * math.cos(psi_ref))  # 왼쪽 +
+        head_err = self.normalize_angle(yaw_p - psi_ref)
         # 곡률은 앞축 위치에서 kappa_preview_time 만큼 앞을 본다
-        jp = min(int(np.searchsorted(path['cum'], path['cum'][j] + v * self.kappa_preview_t)), len(kappa) - 1)
+        jp = min(int(np.searchsorted(path['cum'], cum_ref + v * self.kappa_preview_t)), len(kappa) - 1)
         k_ff = float(kappa[jp])
         ff = math.atan(L * k_ff)
         us = self.understeer_gain * v * v * k_ff
@@ -1279,9 +1287,33 @@ class MPCNode(Node):
         e_term = -math.atan2(self.stanley_k * e, v + self.stanley_v_soft)
         steer = ff + us + h_term + e_term
         self.dbg.update(ff=ff, us=us, head_term=h_term, lat_term=e_term, e=e,
-                        head_err=head_err, k_ff=k_ff, psi_path=float(psi[j]), j=float(j),
+                        head_err=head_err, k_ff=k_ff, psi_path=float(psi_ref), j=float(j),
                         r_pred=r)
         return float(np.clip(steer, self.settings.min_steer, self.settings.max_steer))
+
+    @staticmethod
+    def project_on_path(path, psi, j, fx, fy):
+        """
+        Project (fx, fy) onto the path segment next to vertex j (the one it falls on) and
+        interpolate along it: returns the point, heading and arc length there.
+        """
+        n = len(psi)
+        x, y = path['x'], path['y']
+
+        def seg(a):
+            b = a + 1
+            dx, dy = x[b] - x[a], y[b] - y[a]
+            l2 = dx * dx + dy * dy
+            u = 0.0 if l2 < 1e-12 else ((fx - x[a]) * dx + (fy - y[a]) * dy) / l2
+            return a, b, u
+
+        a, b, u = seg(j) if j < n - 1 else seg(j - 1)
+        if u < 0.0 and a > 0:            # the point lies before vertex j: use the previous segment
+            a, b, u = seg(a - 1)
+        u = min(max(u, 0.0), 1.0)
+        dpsi = math.atan2(math.sin(psi[b] - psi[a]), math.cos(psi[b] - psi[a]))
+        return (x[a] + u * (x[b] - x[a]), y[a] + u * (y[b] - y[a]), psi[a] + u * dpsi,
+                path['cum'][a] + u * (path['cum'][b] - path['cum'][a]))
 
     def pure_pursuit_steer(self, path, lookahead):
         """경로 위 lookahead 거리 앞의 점을 향하는 Pure Pursuit 조향각 (기준점: 뒤축)."""
@@ -1469,6 +1501,8 @@ class MPCNode(Node):
         dp("publish_steer_debug", True)
         # delay compensation yaw rate: "command" (bicycle model of the last command) | "measured"
         dp("steer_predict_yaw_rate", "command")
+        # Stanley reference: false = nearest path vertex, true = interpolated on the segment
+        dp("stanley_interpolate", False)
 
         # LiDAR / fan
         dp("max_sight", 5.0)
