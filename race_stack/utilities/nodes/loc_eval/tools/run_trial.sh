@@ -11,8 +11,9 @@
 #   BAG=0|1                record /scan, GT, /drive, obstacles, TSPC markers to OUT_DIR/bag
 #   TSPC_PARAMS=file.yaml  TSPC parameter file (default tspc_params_fast.yaml)
 #   MAP=berlin
+#   EVAL=1|0               0 = no loc_eval / rtf monitor (only race stack + race manager, like a manual run)
 OUT=$1; SRC=$2; DUR=$3; NOBS=$4; SEED=$5
-ORDER=${ORDER:-tspc_first}; RVIZ=${RVIZ:-1}; BAG=${BAG:-0}
+ORDER=${ORDER:-tspc_first}; RVIZ=${RVIZ:-1}; BAG=${BAG:-0}; EVAL=${EVAL:-1}
 TSPC_PARAMS=${TSPC_PARAMS:-tspc_params_fast.yaml}; MAP=${MAP:-berlin}
 TOOLS=$(cd "$(dirname "$0")" && pwd)
 REPO=$HOME/forza_ws
@@ -28,7 +29,7 @@ sleep 1
 # which code was this? (the comparison is meaningless without it)
 cat > meta.json <<META
 {"pose_source": "$SRC", "duration_s": $DUR, "num_obstacles": $NOBS, "seed": $SEED,
- "order": "$ORDER", "rviz": $RVIZ, "tspc_params": "$TSPC_PARAMS", "map": "$MAP",
+ "order": "$ORDER", "rviz": $RVIZ, "eval": $EVAL, "tspc_params": "$TSPC_PARAMS", "map": "$MAP",
  "commit": "$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null)",
  "dirty": "$(git -C "$REPO" status --porcelain 2>/dev/null | grep -v '^??' | wc -l)",
  "started": "$(date -Iseconds)"}
@@ -44,10 +45,12 @@ sleep 15
 ros2 topic pub --once -w 2 /initialpose geometry_msgs/msg/PoseWithCovarianceStamped \
   "{header: {frame_id: map}, pose: {pose: {position: {x: 0.5, y: 1.25}, orientation: {z: -0.3428978, w: 0.9393727}}}}" > /dev/null 2>&1
 sleep 3
-ros2 launch loc_eval loc_eval_launch.xml log_dir:="$OUT" tag:="$(basename "$OUT")" map_name:=$MAP > eval.log 2>&1 &
-PIDS+=($!)
-python3 "$TOOLS/rtf_mon.py" "$OUT/rtf.json" > /dev/null 2>&1 &
-PIDS+=($!)
+if [ "$EVAL" = "1" ]; then
+  ros2 launch loc_eval loc_eval_launch.xml log_dir:="$OUT" tag:="$(basename "$OUT")" map_name:=$MAP > eval.log 2>&1 &
+  PIDS+=($!)
+  python3 "$TOOLS/rtf_mon.py" "$OUT/rtf.json" > /dev/null 2>&1 &
+  PIDS+=($!)
+fi
 if [ "$BAG" = "1" ]; then
   ros2 bag record -o "$OUT/bag" /scan /car_state/odom_GT /car_state/odom /drive \
     /sim/obstacles /tspc_obstacles_marker /sim/lap_count /tspc/debug_steer > /dev/null 2>&1 &

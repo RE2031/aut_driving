@@ -47,6 +47,8 @@ def read(uri):
     scans, gt = [], []
     while rd.has_next():
         topic, data, _ = rd.read_next()
+        if topic not in ('/scan', '/car_state/odom_GT'):
+            continue
         m = deserialize_message(data, get_message(types[topic]))
         st = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
         if topic == '/scan':

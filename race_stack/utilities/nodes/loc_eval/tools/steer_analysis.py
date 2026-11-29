@@ -28,7 +28,8 @@ from rosidl_runtime_py.utilities import get_message
 
 FIELDS_V1 = ('v', 'mode', 'tracker', 'safety', 'path_steer', 'steer_mpc', 'steer_lpf', 'steer_cmd',
              'rate_limited', 'dt', 'ff', 'us', 'head_term', 'lat_term', 'e', 'head_err', 'k_ff')
-FIELDS = FIELDS_V1 + ('psi_path', 'j', 'r_pred', 'yaw', 'yaw_rate_meas')
+FIELDS_V2 = FIELDS_V1 + ('psi_path', 'j', 'r_pred', 'yaw', 'yaw_rate_meas')
+FIELDS = FIELDS_V2 + ('compute_ms', 'pose_age_ms')
 
 
 def read(uri):
@@ -44,8 +45,8 @@ def read(uri):
         m = deserialize_message(data, get_message(types[topic]))
         if topic == '/tspc/debug_steer':
             row = list(m.data)
-            if len(row) == len(FIELDS_V1):          # bags from before the extra fields
-                row += [float('nan')] * (len(FIELDS) - len(FIELDS_V1))
+            if len(row) in (len(FIELDS_V1), len(FIELDS_V2)):   # bags from older versions
+                row += [float('nan')] * (len(FIELDS) - len(row))
             if len(row) == len(FIELDS):
                 dbg.append([t * 1e-9] + row)
         else:
