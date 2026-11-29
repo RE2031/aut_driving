@@ -112,6 +112,9 @@ class MPCNode(Node):
         self.mode = FOLLOW
         self.scan_generation = 0
         self.last_mem_scan_generation = 0
+        self.last_scan_stamp = -1.0        # stamp of the last accepted scan (duplicate filter)
+        self.dup_scans = 0                 # scans ignored as duplicates (diagnostics)
+        self.ray_cleared = 0               # memory cells removed by ray clearing (diagnostics)
         self.prev_idx = None
         self.lidar_local = np.zeros((0, 2))
         self.mem = {}                      # (si, di) -> [s_g, d, hits, last_seen]
@@ -247,6 +250,10 @@ class MPCNode(Node):
         self.use_map_filter = bool(gp("use_map_wall_filter"))
         self.map_wall_margin = float(gp("map_wall_margin"))
         self.obs_depth = float(gp("obstacle_assumed_depth"))
+        self.scan_drop_duplicates = bool(gp("scan_drop_duplicates"))
+        self.ray_clearing = bool(gp("obstacle_ray_clearing"))
+        self.ray_clear_margin = float(gp("ray_clear_margin"))
+        self.ray_clear_window = max(int(gp("ray_clear_window_beams")), 0)
 
         # 차체 가장자리 ~ 장애물 점 사이 간격: 최소(hard) / 원하는(soft) 값
         self.min_clear = float(gp("avoid_min_clearance"))
@@ -359,7 +366,19 @@ class MPCNode(Node):
     # Callbacks
     # -----------------------------------------------------------
     def lidar_callback(self, scan_msg):
-        """ Store the latest LaserScan. """
+        """
+        Store the latest LaserScan.
+        The simulator re-sends about a quarter of its scans unchanged (same stamp, same
+        ranges). Counting those as new scans lets ONE scan satisfy obstacle_confirm_scans
+        on its own, so a single misregistered scan becomes a confirmed obstacle. With
+        scan_drop_duplicates, a scan whose stamp is not newer than the last one is ignored.
+        """
+        st = scan_msg.header.stamp
+        t = st.sec + st.nanosec * 1e-9
+        if self.scan_drop_duplicates and t <= self.last_scan_stamp:
+            self.dup_scans += 1
+            return
+        self.last_scan_stamp = t
         self.last_scan = scan_msg
         self.scan_generation += 1
 
@@ -508,7 +527,8 @@ class MPCNode(Node):
             self.get_logger().info(
                 f"mode={self.mode} v_race={v_race:.2f} v_odom={self.current_speed:.2f} "
                 f"v_cmd={speed_cmd:.2f} steer={steer_cmd:.3f} d_ego={win['d_ego']:.2f} "
-                f"obs_pts={obs['s'].size}")
+                f"obs_pts={obs['s'].size} dup_scans={self.dup_scans} "
+                f"ray_cleared={self.ray_cleared}")
 
         self.show_predicted_paths(global_paths, best_idx)
         self.show_obstacles(win, obs)
@@ -713,13 +733,14 @@ class MPCNode(Node):
         L = self.track_length
         s_ego_g = win['s_ego_g']
         pts = self.lidar_local
+        sc = self.last_scan
+        t_scan = (sc.header.stamp.sec + sc.header.stamp.nanosec * 1e-9) if sc is not None else 0.0
+        scan_pose = self.pose_at(t_scan)
+        seen = set()
         if pts.shape[0]:
-            sc = self.last_scan
-            t_scan = (sc.header.stamp.sec + sc.header.stamp.nanosec * 1e-9) if sc is not None else 0.0
-            s_p, lat, in_track = self.frenet_of_points(win, pts, self.pose_at(t_scan))
+            s_p, lat, in_track = self.frenet_of_points(win, pts, scan_pose)
             keep = in_track & (s_p > -1.0) & (s_p < self.detect_distance)
             c = self.MEM_CELL
-            seen = set()
             for sp, dp in zip(s_p[keep], lat[keep]):
                 sg = (s_ego_g + sp) % L
                 key = (int(sg // c), int(math.floor(dp / c)))
@@ -732,12 +753,68 @@ class MPCNode(Node):
                         cell[2] += 1
                 seen.add(key)
 
+        if self.ray_clearing and sc is not None:
+            self.clear_free_cells(sc, scan_pose, seen)
+
         # 오래되었거나 이미 지나친 칸 제거
         dead = [key for key, cell in self.mem.items()
                 if now - cell[3] > self.mem_time
                 or self.ahead_of(cell[0], s_ego_g) < -1.5]
         for key in dead:
             del self.mem[key]
+
+    def mem_cells_xy(self, sg, d):
+        """Track-global (s, d) of memory cells -> map (x, y), same mapping as show_obstacles."""
+        idx = np.clip(np.searchsorted(self.s, sg, side='right') - 1, 0, len(self.s) - 1)
+        along = sg - self.s[idx]
+        return (self.waypoints[idx, 1:3] + along[:, None] * self.tan[idx]
+                + d[:, None] * self.nrm[idx])
+
+    def clear_free_cells(self, scan, pose, seen):
+        """
+        Ray clearing: remove a memory cell when this scan looks straight THROUGH it.
+
+        If the beams pointing at a cell all return from clearly beyond it
+        (min range over +-ray_clear_window beams > cell range + ray_clear_margin),
+        that spot is free now, whatever put it in memory:
+          - a misregistered scan (stamp/pose error) that dragged wall points onto the track,
+          - an obstacle the race manager removed at the lap change (stale memory).
+        A real obstacle returns the beam AT its own range, and anything hidden behind
+        another object gets a shorter return, so neither is removed. Cells outside the
+        LiDAR field of view keep the old time-based expiry.
+        """
+        if not self.mem:
+            return
+        keys = [k for k in self.mem if k not in seen]
+        if not keys:
+            return
+        cells = np.array([(self.mem[k][0], self.mem[k][1]) for k in keys])
+        xy = self.mem_cells_xy(cells[:, 0], cells[:, 1])
+        px, py, pyaw = pose
+        c, s_ = math.cos(pyaw), math.sin(pyaw)
+        dx, dy = xy[:, 0] - px, xy[:, 1] - py
+        lx = c * dx + s_ * dy - self.lidar_x_offset           # in the laser frame
+        ly = -s_ * dx + c * dy
+        r = np.hypot(lx, ly)
+        bearing = np.arctan2(ly, lx)
+
+        ranges = np.asarray(scan.ranges, dtype=float)
+        n = ranges.size
+        if n == 0 or scan.angle_increment == 0.0:
+            return
+        r_max = float(scan.range_max) if scan.range_max > 0.0 else 30.0
+        ranges = np.where(np.isfinite(ranges), ranges, r_max)     # no return = free to max range
+        i = np.rint((bearing - scan.angle_min) / scan.angle_increment).astype(int)
+        w = self.ray_clear_window
+        valid = (i - w >= 0) & (i + w < n) & (r > 0.3) & (r < r_max - 1.0)
+        if not np.any(valid):
+            return
+        iv = i[valid]
+        r_min = np.min(np.stack([ranges[iv + k] for k in range(-w, w + 1)]), axis=0)
+        free = r_min > r[valid] + self.ray_clear_margin
+        for j in np.flatnonzero(valid)[free]:
+            del self.mem[keys[j]]
+        self.ray_cleared += int(np.sum(free))
 
     def memory_obstacles(self, win):
         """확정된 메모리 점들을 ego 기준 (s, d) 로 돌려준다."""
@@ -1357,6 +1434,10 @@ class MPCNode(Node):
         dp("obstacle_confirm_scans", 2)
         dp("obstacle_memory_time", 1.5)
         dp("obstacle_assumed_depth", 0.15)
+        dp("scan_drop_duplicates", True)
+        dp("obstacle_ray_clearing", True)
+        dp("ray_clear_margin", 0.30)
+        dp("ray_clear_window_beams", 3)
         dp("track_half_width_default", 1.0)
         dp("track_wall_margin", 0.15)
         dp("use_map_wall_filter", True)
