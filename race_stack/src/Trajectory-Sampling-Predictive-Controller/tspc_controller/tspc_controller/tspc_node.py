@@ -10,6 +10,7 @@ import yaml
 import rclpy
 from rclpy.node import Node
 from nav_msgs.msg import Odometry
+from std_msgs.msg import Float32MultiArray
 from ackermann_msgs.msg import AckermannDriveStamped
 from geometry_msgs.msg import Point, PoseStamped
 from sensor_msgs.msg import LaserScan
@@ -102,6 +103,7 @@ class MPCNode(Node):
         self.current_y = 0.0
         self.current_yaw = 0.0
         self.current_speed = 0.0
+        self.current_yaw_rate = 0.0       # measured (EKF) yaw rate [rad/s]
         self.last_pose_for_speed = None   # 실차(PoseStamped) 속도 추정용 (t, x, y)
 
         self.path_steer = 0.0   # 현재 활성 경로의 Pure Pursuit 조향
@@ -150,6 +152,10 @@ class MPCNode(Node):
         self.wpts_marker = Marker()
         self.pred_path_pub = self.create_publisher(MarkerArray, "/pred_path_marker", 1)
         self.obs_pub = self.create_publisher(Marker, "/tspc_obstacles_marker", 1)
+        # Steering diagnostics, one message per control cycle (layout: STEER_DEBUG_FIELDS)
+        self.steer_dbg_pub = self.create_publisher(Float32MultiArray, "/tspc/debug_steer", 10) \
+            if bool(self.get_parameter("publish_steer_debug").value) else None
+        self.dbg = {}
 
         # Load waypoints from JSON file
         waypoints_file = os.path.join(self.map_dir, 'global_waypoints.json')
@@ -232,6 +238,7 @@ class MPCNode(Node):
         self.understeer_gain = float(gp("understeer_gain"))
         self.kappa_preview_t = float(gp("kappa_preview_time"))
         self.steer_lookahead_t = float(gp("steer_lookahead_time"))
+        self.steer_predict_source = str(gp("steer_predict_yaw_rate")).lower()
         self.speed_lookahead_t = float(gp("speed_lookahead_time"))
         self.avoid_lookahead = float(gp("avoid_lookahead_distance"))
         self.avoid_lookahead_gain = float(gp("avoid_lookahead_speed_gain"))
@@ -387,6 +394,7 @@ class MPCNode(Node):
         if not self.use_real:
             lin = msg.twist.twist.linear
             self.current_speed = math.hypot(lin.x, lin.y)
+            self.current_yaw_rate = float(msg.twist.twist.angular.z)
 
     def estimate_speed_from_pose(self, x, y):
         """실차 PoseStamped 에는 속도가 없으므로 위치 차분 + 저역통과로 추정한다."""
@@ -510,10 +518,15 @@ class MPCNode(Node):
         # 조향 저역통과 + 변화율 제한
         now = time.monotonic()
         elapsed = max(now - self.last_steer_update, 0.0)
+        steer_mpc = steer_cmd
         steer_cmd = self.prev_steer + self.steer_lpf * (steer_cmd - self.prev_steer)
+        steer_lpf = steer_cmd
         max_steer_delta = self.settings.max_steer_rate * elapsed
         steer_cmd = float(np.clip(steer_cmd, self.prev_steer - max_steer_delta,
                                   self.prev_steer + max_steer_delta))
+        if self.steer_dbg_pub is not None:
+            self.publish_steer_debug(state.v, use_pp, steer_mpc, steer_lpf, steer_cmd,
+                                     abs(steer_cmd - steer_lpf) > 1e-6, elapsed)
         self.prev_steer = steer_cmd
         self.last_steer_update = now
 
@@ -532,6 +545,36 @@ class MPCNode(Node):
 
         self.show_predicted_paths(global_paths, best_idx)
         self.show_obstacles(win, obs)
+
+    STEER_DEBUG_FIELDS = (
+        'v', 'mode', 'tracker', 'safety', 'path_steer', 'steer_mpc', 'steer_lpf', 'steer_cmd',
+        'rate_limited', 'dt', 'ff', 'us', 'head_term', 'lat_term', 'e', 'head_err', 'k_ff',
+        'psi_path', 'j', 'r_pred', 'yaw', 'yaw_rate_meas')
+
+    def publish_steer_debug(self, v, use_pp, steer_mpc, steer_lpf, steer_cmd, limited, dt):
+        """
+        One row per control cycle on /tspc/debug_steer, fields in STEER_DEBUG_FIELDS order:
+          mode     0 FOLLOW, 1 AVOID, 2 STOP
+          tracker  0 Stanley, 1 Pure Pursuit
+          safety   0 planned path clear, 1 candidate 0 (=path steer) clear,
+                   2 another fan candidate chosen, 3 all candidates blocked
+          path_steer -> steer_mpc (after safety layer) -> steer_lpf (low-pass)
+                     -> steer_cmd (after rate limit, what is sent)
+          ff, us, head_term, lat_term  Stanley terms (sum = path_steer when tracker 0)
+          e [m], head_err [rad], k_ff [1/m]  Stanley inputs
+          psi_path [rad], j  path heading / index at the front axle, r_pred yaw rate used for
+          the delay compensation, yaw and yaw_rate_meas the state it started from
+        """
+        d = self.dbg
+        mode = {FOLLOW: 0, AVOID: 1, STOP: 2}.get(self.mode, -1)
+        row = [v, mode, 1.0 if (use_pp or self.tracker != "stanley") else 0.0, d.get('safety', -1),
+               self.path_steer, steer_mpc, steer_lpf, steer_cmd, float(limited), dt,
+               d.get('ff', 0.0), d.get('us', 0.0), d.get('head_term', 0.0), d.get('lat_term', 0.0),
+               d.get('e', 0.0), d.get('head_err', 0.0), d.get('k_ff', 0.0),
+               d.get('psi_path', 0.0), d.get('j', -1.0), d.get('r_pred', 0.0),
+               self.current_yaw, self.current_yaw_rate]
+        self.steer_dbg_pub.publish(Float32MultiArray(data=[float(x) for x in row]))
+        self.dbg = {}
 
     def normalize_angle(self, angle):
         """Wrap angle to [-pi, pi]."""
@@ -1209,7 +1252,14 @@ class MPCNode(Node):
         v = max(self.current_speed, 0.0)
         L = self.settings.wheelbase
         t = self.steer_lookahead_t
-        r = v * math.tan(self.prev_steer) / L
+        # Yaw rate for the delay compensation. "command" predicts it from the LAST steering
+        # command, which feeds that command straight back into this cycle's heading error
+        # (gain -k_h*v*t/L: about -0.9 at 8 m/s, so the command flips sign almost every
+        # cycle). "measured" uses the EKF yaw rate instead and breaks that loop.
+        if self.steer_predict_source == "measured" and not self.use_real:
+            r = self.current_yaw_rate
+        else:
+            r = v * math.tan(self.prev_steer) / L
         yaw_p = self.current_yaw + r * t
         xm = self.current_x + v * t * math.cos(self.current_yaw + 0.5 * r * t)
         ym = self.current_y + v * t * math.sin(self.current_yaw + 0.5 * r * t)
@@ -1223,9 +1273,14 @@ class MPCNode(Node):
         # 곡률은 앞축 위치에서 kappa_preview_time 만큼 앞을 본다
         jp = min(int(np.searchsorted(path['cum'], path['cum'][j] + v * self.kappa_preview_t)), len(kappa) - 1)
         k_ff = float(kappa[jp])
-        steer = (math.atan(L * k_ff) + self.understeer_gain * v * v * k_ff
-                 - self.stanley_k_heading * head_err
-                 - math.atan2(self.stanley_k * e, v + self.stanley_v_soft))
+        ff = math.atan(L * k_ff)
+        us = self.understeer_gain * v * v * k_ff
+        h_term = -self.stanley_k_heading * head_err
+        e_term = -math.atan2(self.stanley_k * e, v + self.stanley_v_soft)
+        steer = ff + us + h_term + e_term
+        self.dbg.update(ff=ff, us=us, head_term=h_term, lat_term=e_term, e=e,
+                        head_err=head_err, k_ff=k_ff, psi_path=float(psi[j]), j=float(j),
+                        r_pred=r)
         return float(np.clip(steer, self.settings.min_steer, self.settings.max_steer))
 
     def pure_pursuit_steer(self, path, lookahead):
@@ -1335,6 +1390,7 @@ class MPCNode(Node):
         self.fan_checks += 1
         if self.safety_mode == "path" and not self.path_collides(path):
             # 계획 경로가 정지거리 안에서 안전하면 경로 추종 조향을 그대로 쓴다
+            self.dbg['safety'] = 0
             return float(self.path_steer), [], -1, True
         steering_candidates = self.generate_candidate_controls()
         global_paths = []
@@ -1355,9 +1411,11 @@ class MPCNode(Node):
             collisions.append(collision)
 
         if not collisions[0]:
+            self.dbg['safety'] = 1
             return float(steering_candidates[0]), global_paths, 0, True
         self.fan_overrides += 1
         best_idx = int(np.argmin(costs))
+        self.dbg['safety'] = 2 if not collisions[best_idx] else 3
         return float(steering_candidates[best_idx]), global_paths, best_idx, not collisions[best_idx]
 
     # -----------------------------------------------------------
@@ -1408,6 +1466,9 @@ class MPCNode(Node):
         dp("avoid_lookahead_speed_gain", 0.15)
         dp("pp_rear_axle_offset", 0.0)
         dp("steer_filter_alpha", 1.0)
+        dp("publish_steer_debug", True)
+        # delay compensation yaw rate: "command" (bicycle model of the last command) | "measured"
+        dp("steer_predict_yaw_rate", "command")
 
         # LiDAR / fan
         dp("max_sight", 5.0)
