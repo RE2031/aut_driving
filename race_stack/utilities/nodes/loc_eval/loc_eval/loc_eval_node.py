@@ -20,6 +20,17 @@ Phantom obstacles: TSPC's obstacle points (/tspc_obstacles_marker) farther than
 phantom_radius from every spawned obstacle (/sim/obstacles). Any phantom forces TSPC
 into AVOID mode, which is the "slows down on an empty straight" symptom.
 
+Phantoms are only counted while the car moves (a crashed car parked against a wall sees
+the wall as an obstacle forever). Points within phantom_radius of the PREVIOUS layout's
+obstacles shortly after the race manager re-draws them (every lap) are counted
+separately as 'stale': the obstacle really vanished and TSPC's memory still holds it.
+
+Detection: every spawned obstacle is followed along the raceline. When the car passes it,
+the pass is scored by how far ahead (along the track) TSPC first had a point on it:
+  detected  first seen >= late_distance ahead
+  late      first seen, but closer than late_distance
+  missed    never seen before the car passed it
+
 All stamps in this stack are wall clock (the bridge publishes no /clock), so receive
 time is time.time().
 """
@@ -160,6 +171,8 @@ class LocEval(Node):
         self.declare_parameter('pf_topic', '/pf/viz/inferred_pose')      # raw particle filter
         self.declare_parameter('obstacle_marker_topic', '/tspc_obstacles_marker')
         self.declare_parameter('phantom_radius', 0.45)
+        self.declare_parameter('stale_window', 3.0)    # s after a re-draw that old obstacles count as stale
+        self.declare_parameter('late_distance', 2.0)   # m ahead; seen later than this = late
         self.declare_parameter('report_period', 2.0)
         self.declare_parameter('min_speed', 0.5)   # ignore samples while parked
         self.declare_parameter('log_dir', 'loc_eval_logs')
@@ -176,8 +189,14 @@ class LocEval(Node):
         self.streams = {'drive': Stats(), 'pf': Stats()}
         self.last_gt_at_msg = {'drive': None, 'pf': None}
         self.obstacles = np.zeros((0, 2))
-        self.ph = {'win_msgs': 0, 'win_bad': 0, 'win_pts': 0,
-                   'lap_msgs': 0, 'lap_bad': 0, 'run_msgs': 0, 'run_bad': 0, 'run_pts': 0}
+        self.prev_obstacles = np.zeros((0, 2))
+        self.layout_t = 0.0
+        self.stale_window = float(self.get_parameter('stale_window').value)
+        self.late_distance = float(self.get_parameter('late_distance').value)
+        self.ph = {f'{k}_{f}': 0 for k in ('win', 'lap', 'run')
+                   for f in ('msgs', 'bad', 'stale', 'pts')}
+        self.passes = []                       # active obstacle passes (see Detection above)
+        self.det = {'lap': [], 'run': []}      # finished passes
         self.lap = None
         self.lap_summaries = []
         self.win_t0 = time.time()
@@ -209,6 +228,9 @@ class LocEval(Node):
             self.raceline = np.array([[p['x_m'], p['y_m']] for p in w])
             t = np.roll(self.raceline, -1, axis=0) - self.raceline
             self.rl_nrm = np.stack([-t[:, 1], t[:, 0]], axis=1) / np.linalg.norm(t, axis=1)[:, None]
+            seg = np.linalg.norm(t, axis=1)
+            self.rl_s = np.concatenate(([0.0], np.cumsum(seg[:-1])))
+            self.rl_len = float(np.sum(seg))
         self.ctl = {'win': [], 'lap': [], 'run': []}   # (t, steer, speed_cmd, d_true)
         self.d_true = float('nan')
 
@@ -257,8 +279,11 @@ class LocEval(Node):
         hz = 1.0 / np.median(dt) if dt.size else 0.0
         # high-pass steering: what is left after a 0.5 s moving average = wiggle
         n = max(int(round(0.5 * hz)), 3)
-        smooth = np.convolve(st, np.ones(n) / n, mode='same')
-        wig = (st - smooth)[moving]
+        if st.size > 2 * n:
+            smooth = np.convolve(st, np.ones(n) / n, mode='same')
+            wig = (st - smooth)[moving]
+        else:   # too few samples for a 0.5 s window (e.g. a stalled controller)
+            wig = np.zeros(0)
         # direction reversals of the steering rate per second (sign changes of d(steer))
         ds = np.diff(st)
         ds = ds[np.abs(ds) > 1e-3]
@@ -305,21 +330,94 @@ class LocEval(Node):
                            f"{row['age_ms']:.1f}" if 'age_ms' in row else '',
                            self.last_phantom_pts])
 
+    def s_of(self, x, y):
+        """Arc length along the raceline of the point nearest to (x, y)."""
+        i = int(np.argmin(np.sum((self.raceline - (x, y)) ** 2, axis=1)))
+        return float(self.rl_s[i])
+
+    def ahead(self, s_obj, s_car):
+        """Signed along-track distance from car to object, in (-L/2, L/2]."""
+        L = self.rl_len
+        return (s_obj - s_car + 0.5 * L) % L - 0.5 * L
+
     def obstacles_cb(self, m):
-        self.obstacles = np.array([[p.position.x, p.position.y] for p in m.poses]).reshape(-1, 2)
+        o = np.array([[p.position.x, p.position.y] for p in m.poses]).reshape(-1, 2)
+        if o.shape == self.obstacles.shape and np.allclose(o, self.obstacles):
+            return   # the spawner re-sends the same layout every second
+        self.prev_obstacles = self.obstacles
+        self.obstacles = o
+        self.layout_t = time.time()
+        for ps in self.passes:   # layout gone before the car reached these
+            if ps['armed'] and not ps['done']:
+                ps['result'] = 'unfinished'
+        self.passes = []
+        if self.raceline is not None:
+            self.passes = [{'xy': xy, 's': self.s_of(*xy), 'armed': False, 'done': False,
+                            'first_seen': None, 'lap': self.lap} for xy in o]
+
+    def update_passes(self, P):
+        if self.raceline is None or not self.passes or not self.gt.h:
+            return
+        g = self.gt.h[-1]
+        s_car = self.s_of(g[1], g[2])
+        for ps in self.passes:
+            if ps['done']:
+                continue
+            d = self.ahead(ps['s'], s_car)
+            if d > 0.0:
+                ps['armed'] = True
+            if not ps['armed']:
+                continue
+            seen = P.shape[0] > 0 and float(np.min(np.linalg.norm(P - ps['xy'], axis=1))) <= self.phantom_radius
+            if seen and ps['first_seen'] is None and d > 0.0:
+                ps['first_seen'] = d
+            if d < -0.5:
+                ps['done'] = True
+                fs = ps['first_seen']
+                res = 'missed' if fs is None else ('late' if fs < self.late_distance else 'detected')
+                rec = {'lap': ps['lap'], 'x': float(ps['xy'][0]), 'y': float(ps['xy'][1]),
+                       'result': res, 'first_seen_ahead_m': fs}
+                for k in self.det:
+                    self.det[k].append(rec)
+                if res != 'detected':
+                    self.get_logger().warn(
+                        f"obstacle at ({rec['x']:.2f}, {rec['y']:.2f}) {res}"
+                        + (f' (first seen {fs:.2f} m ahead)' if fs is not None else ''))
+
+    @staticmethod
+    def detection_summary(recs):
+        out = {'passes': len(recs)}
+        for r in ('detected', 'late', 'missed'):
+            out[r] = sum(1 for x in recs if x['result'] == r)
+        fs = [x['first_seen_ahead_m'] for x in recs if x['first_seen_ahead_m'] is not None]
+        if fs:
+            out['first_seen_min_m'] = float(np.min(fs))
+            out['first_seen_p10_m'] = float(np.percentile(fs, 10))
+            out['first_seen_median_m'] = float(np.median(fs))
+        return out
 
     def marker_cb(self, m):
-        n = 0
-        if m.points:
-            P = np.array([[p.x, p.y] for p in m.points])
+        P = np.array([[p.x, p.y] for p in m.points]).reshape(-1, 2)
+        self.update_passes(P)
+        moving = bool(self.gt.h) and self.gt.h[-1][4] >= self.min_speed
+        if not moving:
+            return
+        n = n_stale = 0
+        if P.shape[0]:
             if self.obstacles.shape[0]:
                 d = np.min(np.linalg.norm(P[:, None, :] - self.obstacles[None, :, :], axis=2), axis=1)
                 bad = d > self.phantom_radius
             else:
                 bad = np.ones(P.shape[0], dtype=bool)
+            if bad.any() and self.prev_obstacles.shape[0] and \
+                    time.time() - self.layout_t < self.stale_window:
+                dp = np.min(np.linalg.norm(P[:, None, :] - self.prev_obstacles[None, :, :], axis=2), axis=1)
+                stale = bad & (dp <= self.phantom_radius)
+                n_stale = int(np.sum(stale))
+                bad &= ~stale
             n = int(np.sum(bad))
-            g = self.gt.h[-1] if self.gt.h else None
-            if n and g is not None:
+            g = self.gt.h[-1]
+            if n:
                 t = f'{time.time():.3f}'
                 for px, py in P[bad][::4]:
                     self.ph_csv.writerow([t, f'{g[1]:.3f}', f'{g[2]:.3f}', f'{g[3]:.4f}',
@@ -329,8 +427,8 @@ class LocEval(Node):
         for k in ('win', 'lap', 'run'):
             ph[f'{k}_msgs'] += 1
             ph[f'{k}_bad'] += int(n > 0)
-        ph['win_pts'] = max(ph['win_pts'], n)
-        ph['run_pts'] = max(ph['run_pts'], n)
+            ph[f'{k}_stale'] += int(n_stale > 0)
+            ph[f'{k}_pts'] = max(ph[f'{k}_pts'], n)
 
     def lap_cb(self, m):
         if self.lap is not None and m.data > self.lap:
@@ -347,7 +445,11 @@ class LocEval(Node):
             st.lap_max_jump = 0.0
         ph = self.ph
         s['phantom_frac'] = ph['lap_bad'] / ph['lap_msgs'] if ph['lap_msgs'] else None
-        ph['lap_msgs'] = ph['lap_bad'] = 0
+        s['stale_frac'] = ph['lap_stale'] / ph['lap_msgs'] if ph['lap_msgs'] else None
+        s['phantom_max_pts'] = ph['lap_pts']
+        ph['lap_msgs'] = ph['lap_bad'] = ph['lap_stale'] = ph['lap_pts'] = 0
+        s['detection'] = self.detection_summary(self.det['lap'])
+        self.det['lap'] = []
         s['control'] = self.control_metrics(self.ctl['lap'])
         self.ctl['lap'] = []
         d = s.get('drive', {})
@@ -359,6 +461,12 @@ class LocEval(Node):
         return s
 
     def report(self):
+        try:
+            self._report()
+        except Exception as exc:  # noqa: BLE001 - a metric bug must not kill the scorer
+            self.get_logger().error(f'report failed: {exc!r}')
+
+    def _report(self):
         now = time.time()
         span = max(now - self.win_t0, 1e-3)
         self.win_t0 = now
@@ -391,8 +499,10 @@ class LocEval(Node):
                 f" | true offset from raceline rms {c['d_true_rms'] or 0:.3f} max {c['d_true_max'] or 0:.3f} m")
         ph = self.ph
         frac = ph['win_bad'] / ph['win_msgs'] if ph['win_msgs'] else 0.0
-        lines.append(f'phantom obstacles: {100 * frac:.0f}% of TSPC cycles, max {ph["win_pts"]} pts')
-        ph['win_msgs'] = ph['win_bad'] = ph['win_pts'] = 0
+        sfrac = ph['win_stale'] / ph['win_msgs'] if ph['win_msgs'] else 0.0
+        lines.append(f'phantom obstacles (moving): {100 * frac:.0f}% of TSPC cycles, max {ph["win_pts"]} pts'
+                     f' | stale (previous layout): {100 * sfrac:.0f}%')
+        ph['win_msgs'] = ph['win_bad'] = ph['win_pts'] = ph['win_stale'] = 0
         self.csv_file.flush()
         self.ph_file.flush()
         self.get_logger().info('\n  ' + '\n  '.join(lines))
@@ -404,7 +514,10 @@ class LocEval(Node):
             run[name]['max_jump'] = st.max_jump
         ph = self.ph
         run['phantom_frac'] = ph['run_bad'] / ph['run_msgs'] if ph['run_msgs'] else None
+        run['stale_frac'] = ph['run_stale'] / ph['run_msgs'] if ph['run_msgs'] else None
         run['phantom_max_pts'] = ph['run_pts']
+        run['detection'] = self.detection_summary(self.det['run'])
+        run['detection_passes'] = self.det['run']
         run['control'] = self.control_metrics(self.ctl['run'])
         run['laps'] = self.lap_summaries
         with open(self.json_path, 'w') as f:
@@ -419,8 +532,12 @@ def main(args=None):
     node = LocEval()
     try:
         rclpy.spin(node)
-    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
+    except KeyboardInterrupt:
         pass
+    except Exception as exc:  # noqa: BLE001 - Ctrl-C can land mid-wait; still write the summary
+        if rclpy.ok():
+            raise
+        print(f'[loc_eval] shutdown: {type(exc).__name__}', flush=True)
     finally:
         node.finish()
         node.destroy_node()
