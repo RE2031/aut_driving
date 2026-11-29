@@ -141,6 +141,9 @@ tspc_node:
     steer_predict_yaw_rate: measured
     # Stanley 기준점을 가장 가까운 경로 '점'이 아니라 경로 '위'의 투영점으로 (heading 계단 제거)
     stanley_interpolate: true
+    # Stanley 횡오차 항(경로 접근 각도) 상한 [deg]. 저속 출발에서 0.9 m 오프셋에 ~70°로
+    # 들어가라고 해서 레이스라인을 지나쳐 흔들리던 것을 줄인다.
+    stanley_max_intercept_deg: 30.0
     speed_ay_max: 8.0
     safety_mode: "path"
     avoid_speed: 1.5

@@ -3,12 +3,15 @@ import math
 import json
 import time
 import collections
+import copy
+import threading
 import numpy as np
 from dataclasses import dataclass
 import os
 import yaml
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Float32MultiArray
 from ackermann_msgs.msg import AckermannDriveStamped
@@ -104,6 +107,9 @@ class MPCNode(Node):
         self.current_yaw = 0.0
         self.current_speed = 0.0
         self.current_yaw_rate = 0.0       # measured (EKF) yaw rate [rad/s]
+        self.cycle_t0 = time.monotonic()  # diagnostics: start of the current control cycle
+        self.pose_age_ms = 0.0
+        self.loop_count = 0               # control cycles since the last periodic log
         self.last_pose_for_speed = None   # 실차(PoseStamped) 속도 추정용 (t, x, y)
 
         self.path_steer = 0.0   # 현재 활성 경로의 Pure Pursuit 조향
@@ -115,6 +121,8 @@ class MPCNode(Node):
         self.scan_generation = 0
         self.last_mem_scan_generation = 0
         self.last_scan_stamp = -1.0        # stamp of the last accepted scan (duplicate filter)
+        self.scan_buf = collections.deque(maxlen=30)   # recent scans (~0.3 s) for the obstacle memory
+        self.last_mem_scan_stamp = -1.0    # stamp of the last scan put into the memory
         self.dup_scans = 0                 # scans ignored as duplicates (diagnostics)
         self.ray_cleared = 0               # memory cells removed by ray clearing (diagnostics)
         self.prev_idx = None
@@ -139,9 +147,18 @@ class MPCNode(Node):
         drive_topic = "/drive"
 
         # Subscribers (속도는 같은 메시지에서 읽는다)
+        # Sensor-data QoS (best effort, newest sample) for the two high-rate inputs. With the
+        # reliable default some launches kept TSPC's pose ~200 ms (ten samples) behind for
+        # the whole run while every other subscriber got it on time; the controller only
+        # ever wants the newest pose and scan, never a repaired old one.
+        if bool(self.get_parameter("sensor_qos").value):
+            in_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+            scan_qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
+        else:
+            in_qos, scan_qos = 1, 10
         self.pose_sub = self.create_subscription(
-            PoseStamped if self.use_real else Odometry, pose_topic, self.pose_update, 1)
-        self.lidar_sub = self.create_subscription(LaserScan, "/scan", self.lidar_callback, 10)
+            PoseStamped if self.use_real else Odometry, pose_topic, self.pose_update, in_qos)
+        self.lidar_sub = self.create_subscription(LaserScan, "/scan", self.lidar_callback, scan_qos)
 
         # Publishers for drive commands and visualization markers
         self.drive_pub = self.create_publisher(AckermannDriveStamped, drive_topic, 1)
@@ -153,9 +170,23 @@ class MPCNode(Node):
         self.pred_path_pub = self.create_publisher(MarkerArray, "/pred_path_marker", 1)
         self.obs_pub = self.create_publisher(Marker, "/tspc_obstacles_marker", 1)
         # Steering diagnostics, one message per control cycle (layout: STEER_DEBUG_FIELDS)
-        self.steer_dbg_pub = self.create_publisher(Float32MultiArray, "/tspc/debug_steer", 10) \
+        self.steer_dbg_pub = self.create_publisher(
+            Float32MultiArray, "/tspc/debug_steer",
+            QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)) \
             if bool(self.get_parameter("publish_steer_debug").value) else None
         self.dbg = {}
+
+        # RViz markers are published from a background thread, newest message per topic,
+        # at viz_rate_hz. Publishing them inline with reliable QoS let a slow subscriber
+        # (RViz at 2+ cores) hold up the control loop: 12-15 cycles/s instead of ~48 and
+        # poses 200 ms old by the time they were used - the start-grid overshoot, and the
+        # reason the same setup sometimes drove well and sometimes not. 0 = old inline way.
+        self.viz_rate = float(self.get_parameter("viz_rate_hz").value)
+        self.viz_out = {}
+        self.viz_lock = threading.Lock()
+        self.last_viz = 0.0
+        if self.viz_rate > 0.0:
+            threading.Thread(target=self.viz_loop, daemon=True).start()
 
         # Load waypoints from JSON file
         waypoints_file = os.path.join(self.map_dir, 'global_waypoints.json')
@@ -240,6 +271,7 @@ class MPCNode(Node):
         self.steer_lookahead_t = float(gp("steer_lookahead_time"))
         self.steer_predict_source = str(gp("steer_predict_yaw_rate")).lower()
         self.stanley_interpolate = bool(gp("stanley_interpolate"))
+        self.max_intercept = math.radians(float(gp("stanley_max_intercept_deg")))
         self.speed_lookahead_t = float(gp("speed_lookahead_time"))
         self.avoid_lookahead = float(gp("avoid_lookahead_distance"))
         self.avoid_lookahead_gain = float(gp("avoid_lookahead_speed_gain"))
@@ -262,6 +294,13 @@ class MPCNode(Node):
         self.ray_clearing = bool(gp("obstacle_ray_clearing"))
         self.ray_clear_margin = float(gp("ray_clear_margin"))
         self.ray_clear_window = max(int(gp("ray_clear_window_beams")), 0)
+        self.memory_scan_sync = bool(gp("memory_scan_sync"))
+        self.mem_scan_tol = float(gp("memory_scan_pose_tolerance"))
+        log_path = str(gp("debug_obstacle_log"))
+        self.obs_log = open(log_path, 'w') if log_path else None
+        if self.obs_log is not None:
+            self.obs_log.write("t_wall,t_scan,t_last_pose,scan_x,scan_y,scan_yaw,cur_x,cur_y,cur_yaw,"
+                               "lx,ly,gx,gy,s,d,mode\n")
 
         # 차체 가장자리 ~ 장애물 점 사이 간격: 최소(hard) / 원하는(soft) 값
         self.min_clear = float(gp("avoid_min_clearance"))
@@ -388,6 +427,7 @@ class MPCNode(Node):
             return
         self.last_scan_stamp = t
         self.last_scan = scan_msg
+        self.scan_buf.append(scan_msg)
         self.scan_generation += 1
 
     def odometry_update(self, msg):
@@ -415,6 +455,10 @@ class MPCNode(Node):
         1) 레이스라인 윈도우 / 2) 장애물 메모리 갱신 / 3) DP 경로 계획
         4) Pure Pursuit / 5) 후보 경로 안전 점검 후 주행 명령 발행
         """
+        self.cycle_t0 = time.monotonic()
+        self.loop_count += 1
+        st0 = pose_msg.header.stamp
+        self.pose_age_ms = (time.time() - (st0.sec + st0.nanosec * 1e-9)) * 1e3
         if self.use_real:
             p = pose_msg.pose
         else:
@@ -442,7 +486,9 @@ class MPCNode(Node):
 
         off, planned = self.plan_offsets(win, obs)
         path = self.build_active_path(win, off)
-        self.show_reference_traj(np.vstack((path['x'], path['y'])))
+        viz = self.viz_due()
+        if viz:
+            self.show_reference_traj(np.vstack((path['x'], path['y'])))
 
         v = max(self.current_speed, 0.0)
         if self.mode == AVOID:
@@ -542,15 +588,18 @@ class MPCNode(Node):
                 f"mode={self.mode} v_race={v_race:.2f} v_odom={self.current_speed:.2f} "
                 f"v_cmd={speed_cmd:.2f} steer={steer_cmd:.3f} d_ego={win['d_ego']:.2f} "
                 f"obs_pts={obs['s'].size} dup_scans={self.dup_scans} "
-                f"ray_cleared={self.ray_cleared}")
+                f"ray_cleared={self.ray_cleared} loop_hz={self.loop_count / 0.5:.0f} "
+                f"pose_age_ms={self.pose_age_ms:.0f}")
+            self.loop_count = 0
 
-        self.show_predicted_paths(global_paths, best_idx)
-        self.show_obstacles(win, obs)
+        if viz:
+            self.show_predicted_paths(global_paths, best_idx)
+            self.show_obstacles(win, obs)
 
     STEER_DEBUG_FIELDS = (
         'v', 'mode', 'tracker', 'safety', 'path_steer', 'steer_mpc', 'steer_lpf', 'steer_cmd',
         'rate_limited', 'dt', 'ff', 'us', 'head_term', 'lat_term', 'e', 'head_err', 'k_ff',
-        'psi_path', 'j', 'r_pred', 'yaw', 'yaw_rate_meas')
+        'psi_path', 'j', 'r_pred', 'yaw', 'yaw_rate_meas', 'compute_ms', 'pose_age_ms')
 
     def publish_steer_debug(self, v, use_pp, steer_mpc, steer_lpf, steer_cmd, limited, dt):
         """
@@ -565,6 +614,8 @@ class MPCNode(Node):
           e [m], head_err [rad], k_ff [1/m]  Stanley inputs
           psi_path [rad], j  path heading / index at the front axle, r_pred yaw rate used for
           the delay compensation, yaw and yaw_rate_meas the state it started from
+          compute_ms  time spent in this control cycle up to the steering command
+          pose_age_ms wall time between the pose's stamp and the start of this cycle
         """
         d = self.dbg
         mode = {FOLLOW: 0, AVOID: 1, STOP: 2}.get(self.mode, -1)
@@ -573,7 +624,8 @@ class MPCNode(Node):
                d.get('ff', 0.0), d.get('us', 0.0), d.get('head_term', 0.0), d.get('lat_term', 0.0),
                d.get('e', 0.0), d.get('head_err', 0.0), d.get('k_ff', 0.0),
                d.get('psi_path', 0.0), d.get('j', -1.0), d.get('r_pred', 0.0),
-               self.current_yaw, self.current_yaw_rate]
+               self.current_yaw, self.current_yaw_rate,
+               (time.monotonic() - self.cycle_t0) * 1e3, self.pose_age_ms]
         self.steer_dbg_pub.publish(Float32MultiArray(data=[float(x) for x in row]))
         self.dbg = {}
 
@@ -698,14 +750,15 @@ class MPCNode(Node):
 
     def update_lidar_points(self):
         """최신 스캔을 ego 좌표계 (x 전방, y 좌측) 점들로 변환한다."""
-        scan = self.last_scan
+        self.lidar_local = self.scan_to_local(self.last_scan)
+
+    def scan_to_local(self, scan):
+        """LaserScan -> ego-frame points (x forward, y left), range/FOV filtered and strided."""
         if scan is None:
-            self.lidar_local = np.zeros((0, 2))
-            return
+            return np.zeros((0, 2))
         ranges = np.asarray(scan.ranges, dtype=float)
         if ranges.size == 0:
-            self.lidar_local = np.zeros((0, 2))
-            return
+            return np.zeros((0, 2))
         angles = scan.angle_min + np.arange(ranges.size) * scan.angle_increment
         wrapped = np.arctan2(np.sin(angles), np.cos(angles))
 
@@ -719,7 +772,32 @@ class MPCNode(Node):
         sel = np.nonzero(valid)[0][::self.lidar_stride]
         r = ranges[sel]
         a = angles[sel]
-        self.lidar_local = np.stack([r * np.cos(a) + self.lidar_x_offset, r * np.sin(a)], axis=1)
+        return np.stack([r * np.cos(a) + self.lidar_x_offset, r * np.sin(a)], axis=1)
+
+    @staticmethod
+    def stamp_of(msg):
+        return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
+    def scan_for_memory(self):
+        """
+        The scan to put into the obstacle memory: the newest one whose stamp the pose
+        history covers (newest pose stamp + memory_scan_pose_tolerance), and newer than the
+        last one used. A scan newer than every pose would be placed with an extrapolated
+        (stale) pose: when the control loop is slow - the first cycles after launch, or
+        AVOID at 11-14 Hz - the newest pose can be 150-190 ms older than the newest scan,
+        which puts wall points 0.3 m into the track. None if no scan qualifies yet.
+        """
+        if not self.scan_buf:
+            return None
+        if not self.memory_scan_sync or not self.pose_hist:
+            sc = self.scan_buf[-1]
+        else:
+            limit = self.pose_hist[-1][0] + self.mem_scan_tol
+            sc = next((m for m in reversed(self.scan_buf) if self.stamp_of(m) <= limit), None)
+        if sc is None or self.stamp_of(sc) <= self.last_mem_scan_stamp:
+            return None
+        self.last_mem_scan_stamp = self.stamp_of(sc)
+        return sc
 
     def pose_at(self, t):
         """
@@ -776,21 +854,23 @@ class MPCNode(Node):
         now = time.monotonic()
         L = self.track_length
         s_ego_g = win['s_ego_g']
-        pts = self.lidar_local
-        sc = self.last_scan
-        t_scan = (sc.header.stamp.sec + sc.header.stamp.nanosec * 1e-9) if sc is not None else 0.0
+        sc = self.scan_for_memory()
+        pts = self.scan_to_local(sc) if sc is not None else np.zeros((0, 2))
+        t_scan = self.stamp_of(sc) if sc is not None else 0.0
         scan_pose = self.pose_at(t_scan)
         seen = set()
         if pts.shape[0]:
             s_p, lat, in_track = self.frenet_of_points(win, pts, scan_pose)
             keep = in_track & (s_p > -1.0) & (s_p < self.detect_distance)
             c = self.MEM_CELL
-            for sp, dp in zip(s_p[keep], lat[keep]):
+            for n_pt, (sp, dp) in enumerate(zip(s_p[keep], lat[keep])):
                 sg = (s_ego_g + sp) % L
                 key = (int(sg // c), int(math.floor(dp / c)))
                 cell = self.mem.get(key)
                 if cell is None:
                     self.mem[key] = [sg, dp, 1, now]
+                    if self.obs_log is not None:
+                        self.log_new_cell(t_scan, scan_pose, pts[keep][n_pt], sg, dp)
                 else:
                     cell[0], cell[1], cell[3] = sg, dp, now
                     if key not in seen:
@@ -806,6 +886,19 @@ class MPCNode(Node):
                 or self.ahead_of(cell[0], s_ego_g) < -1.5]
         for key in dead:
             del self.mem[key]
+
+    def log_new_cell(self, t_scan, pose, pt_local, sg, d):
+        """Diagnostics (debug_obstacle_log): one CSV row per new memory cell."""
+        px, py, pyaw = pose
+        c, s_ = math.cos(pyaw), math.sin(pyaw)
+        gx = px + c * pt_local[0] - s_ * pt_local[1]
+        gy = py + s_ * pt_local[0] + c * pt_local[1]
+        h = self.pose_hist[-1] if self.pose_hist else (0.0, 0.0, 0.0, 0.0)
+        self.obs_log.write(f"{time.time():.4f},{t_scan:.4f},{h[0]:.4f},{px:.4f},{py:.4f},{pyaw:.5f},"
+                           f"{self.current_x:.4f},{self.current_y:.4f},{self.current_yaw:.5f},"
+                           f"{pt_local[0]:.3f},{pt_local[1]:.3f},{gx:.4f},{gy:.4f},{sg:.3f},{d:.3f},"
+                           f"{self.mode}\n")
+        self.obs_log.flush()
 
     def mem_cells_xy(self, sg, d):
         """Track-global (s, d) of memory cells -> map (x, y), same mapping as show_obstacles."""
@@ -1285,6 +1378,11 @@ class MPCNode(Node):
         us = self.understeer_gain * v * v * k_ff
         h_term = -self.stanley_k_heading * head_err
         e_term = -math.atan2(self.stanley_k * e, v + self.stanley_v_soft)
+        if self.max_intercept > 0.0:
+            # The lateral term is the angle at which the car is told to approach the path.
+            # At low speed (v + v_soft ~ 1) it asks for up to ~70 deg for 0.9 m of offset,
+            # so a car already pointing at the path overshoots it and weaves. Cap it.
+            e_term = float(np.clip(e_term, -self.max_intercept, self.max_intercept))
         steer = ff + us + h_term + e_term
         self.dbg.update(ff=ff, us=us, head_term=h_term, lat_term=e_term, e=e,
                         head_err=head_err, k_ff=k_ff, psi_path=float(psi_ref), j=float(j),
@@ -1499,10 +1597,16 @@ class MPCNode(Node):
         dp("pp_rear_axle_offset", 0.0)
         dp("steer_filter_alpha", 1.0)
         dp("publish_steer_debug", True)
+        # RViz marker rate [Hz], published off the control loop; 0 = every cycle, inline
+        dp("viz_rate_hz", 10.0)
+        # best-effort (sensor-data) QoS for the pose and scan subscriptions
+        dp("sensor_qos", True)
         # delay compensation yaw rate: "command" (bicycle model of the last command) | "measured"
         dp("steer_predict_yaw_rate", "command")
         # Stanley reference: false = nearest path vertex, true = interpolated on the segment
         dp("stanley_interpolate", False)
+        # Stanley lateral term limit (approach angle to the path) [deg]; 0 = off
+        dp("stanley_max_intercept_deg", 0.0)
 
         # LiDAR / fan
         dp("max_sight", 5.0)
@@ -1533,6 +1637,10 @@ class MPCNode(Node):
         dp("obstacle_ray_clearing", True)
         dp("ray_clear_margin", 0.30)
         dp("ray_clear_window_beams", 3)
+        dp("debug_obstacle_log", "")
+        # obstacle memory only takes scans the pose history covers (no stale-pose placement)
+        dp("memory_scan_sync", True)
+        dp("memory_scan_pose_tolerance", 0.02)   # s a scan may be newer than the newest pose       # diagnostics: CSV of every new obstacle memory cell
         dp("track_half_width_default", 1.0)
         dp("track_wall_margin", 0.15)
         dp("use_map_wall_filter", True)
@@ -1580,6 +1688,36 @@ class MPCNode(Node):
         dp("speed_cmd_decel", 1000.0)
         dp("avoid_approach_decel", 1000.0)
 
+    def viz_publish(self, pub, msg):
+        """Hand a visualization message to the viz thread (or publish now if viz_rate_hz is 0)."""
+        if self.viz_rate <= 0.0:
+            pub.publish(msg)
+            return
+        with self.viz_lock:
+            self.viz_out[pub] = copy.deepcopy(msg)   # the show_* functions reuse their messages
+
+    def viz_loop(self):
+        period = 1.0 / self.viz_rate
+        while rclpy.ok():
+            time.sleep(period)
+            with self.viz_lock:
+                out, self.viz_out = self.viz_out, {}
+            for pub, msg in out.items():
+                try:
+                    pub.publish(msg)
+                except Exception:  # noqa: BLE001 - shutting down
+                    return
+
+    def viz_due(self):
+        """Build markers only at viz_rate_hz (building them costs time in the loop too)."""
+        if self.viz_rate <= 0.0:
+            return True
+        now = time.monotonic()
+        if now - self.last_viz < 1.0 / self.viz_rate:
+            return False
+        self.last_viz = now
+        return True
+
     def show_waypoints(self):
         self.wpts_marker.points = []
         self.wpts_marker.header.frame_id = '/map'
@@ -1592,7 +1730,7 @@ class MPCNode(Node):
         for i in range(self.waypoints.shape[0]):
             self.wpts_marker.points.append(
                 Point(x=self.waypoints[i, 1], y=self.waypoints[i, 2], z=0.1))
-        self.wpts_pub.publish(self.wpts_marker)
+        self.viz_publish(self.wpts_pub, self.wpts_marker)
 
     def show_reference_traj(self, ref_traj):
         """활성 경로(레이스라인/회피)를 파란 선으로 표시한다. ref_traj: (2+, M)."""
@@ -1607,7 +1745,7 @@ class MPCNode(Node):
         for i in range(ref_traj.shape[1]):
             self.ref_traj_marker.points.append(
                 Point(x=float(ref_traj[0, i]), y=float(ref_traj[1, i]), z=0.2))
-        self.ref_traj_pub.publish(self.ref_traj_marker)
+        self.viz_publish(self.ref_traj_pub, self.ref_traj_marker)
 
     def show_obstacles(self, win, obs):
         """DP 가 사용하는 장애물 점(메모리 포함)을 주황 점으로 표시한다."""
@@ -1628,7 +1766,7 @@ class MPCNode(Node):
             xy = (self.waypoints[idx, 1:3] + along[:, None] * self.tan[idx]
                   + obs['d'][:, None] * self.nrm[idx])
             m.points = [Point(x=float(px), y=float(py), z=0.15) for px, py in xy]
-        self.obs_pub.publish(m)
+        self.viz_publish(self.obs_pub, m)
 
     def show_predicted_paths(self, global_paths, best_idx):
         """후보 궤적 fan 을 빨간 선으로, 선택된 후보를 굵은 흰 선으로 표시한다."""
@@ -1653,7 +1791,7 @@ class MPCNode(Node):
             marker.points = [Point(x=float(path[0, i]), y=float(path[1, i]), z=0.2)
                              for i in range(path.shape[1])]
             marker_array.markers.append(marker)
-        self.pred_path_pub.publish(marker_array)
+        self.viz_publish(self.pred_path_pub, marker_array)
 
 
 def main(args=None):
