@@ -3,6 +3,8 @@ particle_filter:
     # topic names
     scan_topic: '/scan'
     odometry_topic: '/early_fusion/odom'
+    # one MCL step per scan, odometry interpolated to the scan stamp (false = per odom msg)
+    update_on_scan: true
     # range data downsampling
     angle_step: 9
     max_particles: 3000

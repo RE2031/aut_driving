@@ -29,6 +29,7 @@ import numpy as np
 import range_libc
 import time
 from threading import Lock
+from collections import deque
 from particle_filter import utils as Utils
 
 # TF
@@ -84,6 +85,10 @@ class ParticleFiler(Node):
         self.declare_parameter('motion_dispersion_y')
         self.declare_parameter('motion_dispersion_theta')
         self.declare_parameter('scan_topic')
+        # true: one MCL step per scan, with odometry interpolated to the scan stamp.
+        # false: original behaviour, one step per odometry message using whatever scan
+        #        arrived last (scan and motion can then be tens of ms apart).
+        self.declare_parameter('update_on_scan', True)
         self.declare_parameter('odometry_topic')
 
         # parameters
@@ -98,6 +103,7 @@ class ParticleFiler(Node):
         self.SHOW_FINE_TIMING     = self.get_parameter('fine_timing').value
         self.PUBLISH_ODOM         = self.get_parameter('publish_odom').value
         self.DO_VIZ               = self.get_parameter('viz').value
+        self.UPDATE_ON_SCAN       = bool(self.get_parameter('update_on_scan').value)
 
         # sensor model constants
         self.Z_SHORT   = self.get_parameter('z_short').value
@@ -128,6 +134,8 @@ class ParticleFiler(Node):
         self.last_stamp = None
         self.first_sensor_update = True
         self.state_lock = Lock()
+        self.odom_hist = deque(maxlen=100)   # (t, x, y, theta) of the odometry input
+        self.scan_odom_pose = None           # odometry pose at the last scan used
 
         # cache this to avoid memory allocation in motion model
         self.local_deltas = np.zeros((self.MAX_PARTICLES, 3))
@@ -264,7 +272,7 @@ class ParticleFiler(Node):
         # also publish odometry to facilitate getting the localization pose
         if self.PUBLISH_ODOM:
             odom = Odometry()
-            odom.header.stamp = self.get_clock().now().to_msg()
+            odom.header.stamp = stamp
             odom.header.frame_id = 'map'
             odom.pose.pose.position.x = pose[0]
             odom.pose.pose.position.y = pose[1]
@@ -286,7 +294,11 @@ class ParticleFiler(Node):
         if self.pose_pub.get_subscription_count() > 0 and isinstance(self.inferred_pose, np.ndarray):
             # Publish the inferred pose for visualization
             ps = PoseStamped()
-            ps.header.stamp = self.get_clock().now().to_msg()
+            # Stamp with the odometry time the estimate actually describes, not the time
+            # MCL finished. The republisher uses this stamp to roll the pose forward with
+            # EKF odometry, and TSPC uses it to line scans up with poses.
+            ps.header.stamp = self.last_stamp if self.last_stamp is not None \
+                else self.get_clock().now().to_msg()
             ps.header.frame_id = 'map'
             ps.pose.position.x = self.inferred_pose[0]
             ps.pose.position.y = self.inferred_pose[1]
@@ -335,7 +347,7 @@ class ParticleFiler(Node):
 
     def lidarCB(self, msg):
         '''
-        Initializes reused buffers, and stores the relevant laser scanner data for later use.
+        Stores the scan and, with update_on_scan, runs one MCL step for it.
         '''
         if not isinstance(self.laser_angles, np.ndarray):
             self.get_logger().info('...Received first LiDAR message')
@@ -351,6 +363,48 @@ class ParticleFiler(Node):
         self.downsampled_ranges = r
         self.lidar_initialized = True
 
+        if self.UPDATE_ON_SCAN:
+            # The scan is the measurement, so the motion fed to MCL must end exactly at the
+            # scan's stamp. Odometry is interpolated to that instant; the estimate is then
+            # stamped with it.
+            t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+            pose = self.odom_pose_at(t)
+            if pose is None:
+                return
+            if self.scan_odom_pose is not None:
+                self.odometry_data = self.local_motion(self.scan_odom_pose, pose)
+                self.last_stamp = msg.header.stamp
+                self.odom_initialized = True
+            self.scan_odom_pose = pose
+            self.update()
+
+    @staticmethod
+    def local_motion(a, b):
+        '''Motion from pose a to pose b, in the frame of a: [dx, dy, dtheta].'''
+        c, s = np.cos(a[2]), np.sin(a[2])
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        dth = np.arctan2(np.sin(b[2] - a[2]), np.cos(b[2] - a[2]))
+        return np.array([c * dx + s * dy, -s * dx + c * dy, dth])
+
+    def odom_pose_at(self, t):
+        '''Odometry pose at time t, interpolated; extrapolated up to 50 ms past the last one.'''
+        h = self.odom_hist
+        if len(h) < 2 or t < h[0][0]:
+            return None
+        if t >= h[-1][0]:
+            if t - h[-1][0] > 0.05:
+                return None
+            a, b = h[-2], h[-1]
+        else:
+            for i in range(len(h) - 1, 0, -1):
+                if h[i - 1][0] <= t:
+                    a, b = h[i - 1], h[i]
+                    break
+        dt = b[0] - a[0]
+        u = 0.0 if dt <= 1e-9 else (t - a[0]) / dt
+        dth = np.arctan2(np.sin(b[3] - a[3]), np.cos(b[3] - a[3]))
+        return np.array([a[1] + u * (b[1] - a[1]), a[2] + u * (b[2] - a[2]), a[3] + u * dth])
+
     def odomCB(self, msg):
         '''
         Store deltas between consecutive odometry messages in the coordinate space of the car.
@@ -365,13 +419,17 @@ class ParticleFiler(Node):
         pose = np.array([position[0], position[1], orientation])
         self.current_speed = msg.twist.twist.linear.x
 
+        t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if not self.odom_hist or t > self.odom_hist[-1][0]:
+            self.odom_hist.append((t, pose[0], pose[1], pose[2]))
+        if self.UPDATE_ON_SCAN:
+            if self.last_pose is None:
+                self.get_logger().info('...Received first Odometry message')
+            self.last_pose = pose
+            return
+
         if isinstance(self.last_pose, np.ndarray):
-            # changes in x,y,theta in local coordinate system of the car
-            rot = Utils.rotation_matrix(-self.last_pose[2])
-            delta = np.array([position - self.last_pose[0:2]]).transpose()
-            local_delta = (rot*delta).transpose()
-            
-            self.odometry_data = np.array([local_delta[0,0], local_delta[0,1], orientation - self.last_pose[2]])
+            self.odometry_data = self.local_motion(self.last_pose, pose)
             self.last_pose = pose
             self.last_stamp = msg.header.stamp
             self.odom_initialized = True
