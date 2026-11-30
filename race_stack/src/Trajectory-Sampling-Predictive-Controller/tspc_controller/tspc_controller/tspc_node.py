@@ -349,6 +349,18 @@ class MPCNode(Node):
         self.ay_max = float(gp("speed_ay_max"))
         self.ax_max = float(gp("speed_ax_max"))
         self.dec_max = float(gp("speed_dec_max"))
+        # 제동 안정 한계: 제동 하중 이동으로 조향 대비 yaw 이득이 정속의 이 배수를 넘지 않는 감속만
+        # 속도 프로파일에 허용한다 (0 = 끔). 차량 값은 시뮬레이터 sim_params.yaml 과 같게 둔다.
+        self.brake_ratio_max = float(gp("speed_brake_gain_ratio_max"))
+        self.veh_lf = float(gp("veh_lf"))
+        self.veh_lr = self.settings.wheelbase - self.veh_lf
+        self.veh_h = float(gp("veh_cg_height"))
+        self.veh_mu = float(gp("veh_mu"))
+        self.veh_csf = float(gp("veh_C_Sf"))
+        self.veh_csr = float(gp("veh_C_Sr"))
+        self.veh_amax = float(gp("veh_a_max"))
+        self.brake_vgrid = np.arange(0.0, self.settings.max_speed + 1.0, 0.1)
+        self.brake_alim = np.array([self.stable_decel(v) for v in self.brake_vgrid])
         self.avoid_ay_max = float(gp("avoid_ay_max"))
         self.avoid_speed = float(gp("avoid_speed"))
         self.tight_speed = float(gp("avoid_tight_speed"))
@@ -390,6 +402,7 @@ class MPCNode(Node):
         레이스라인 속도를 차량 한계로 다시 제한한다 (폐곡선 가정).
           v <= sqrt(speed_ay_max / |kappa|)  (횡가속도 한계)
           전/후방 패스로 가속 speed_ax_max, 감속 speed_dec_max 를 지키게 한다.
+          speed_brake_gain_ratio_max > 0 이면 감속은 stable_decel(v) 이하로도 제한한다.
         speed_ay_max <= 0 이면 제한하지 않는다.
         """
         v = np.asarray(v, dtype=float).copy()
@@ -406,8 +419,54 @@ class MPCNode(Node):
                 v[a] = min(v[a], math.sqrt(v[b] ** 2 + 2.0 * self.ax_max * ds[b]))
             for i in range(2 * n, 0, -1):                # 감속 한계 (뒤로)
                 a, b = (i - 1) % n, i % n
-                v[a] = min(v[a], math.sqrt(v[b] ** 2 + 2.0 * self.dec_max * ds[a]))
+                # 감속 한계는 이 점의 현재 상한 속도로 정한다 (실제 속도 이상이라 보수적)
+                dec = min(self.dec_max, self.brake_limit(v[a]))
+                v[a] = min(v[a], math.sqrt(v[b] ** 2 + 2.0 * dec * ds[a]))
         return np.clip(v, self.settings.min_speed, self.settings.max_speed)
+
+    def understeer_coeff(self, a):
+        """
+        Steady-state understeer gradient K [rad/(m/s^2)] of the single-track model with load
+        transfer (the gym's vehicle_dynamics_st): delta = L*kappa + K*a_y.
+          normal load per mass, front / rear: g*lr - a*h / g*lf + a*h   (a < 0: braking)
+          K = (lr / (C_Sf * Fzf) - lf / (C_Sr * Fzr)) / mu
+        K < 0 is oversteer; L + K*v^2 <= 0 means the car is unstable by itself at speed v.
+        At a = 0 this gives 0.0028, the same as fitted from driving data (0.0029).
+        """
+        g = 9.81
+        fzf = max(g * self.veh_lr - a * self.veh_h, 1e-3)
+        fzr = max(g * self.veh_lf + a * self.veh_h, 1e-3)
+        return (self.veh_lr / (self.veh_csf * fzf) - self.veh_lf / (self.veh_csr * fzr)) / self.veh_mu
+
+    def stable_decel(self, v):
+        """
+        Largest braking decel [m/s^2, >= 0] at speed v that keeps the steady yaw gain
+        r/delta = v / (L + K(a) v^2) within speed_brake_gain_ratio_max times its constant-speed
+        value. Braking moves load to the front axle: the car turns harder per steering angle and,
+        a little further, becomes unstable by itself (e.g. past ~3.5 m/s^2 at 9.5 m/s). Hard
+        braking while turning into the hairpins set off the steering oscillation. inf when off.
+        """
+        if self.brake_ratio_max <= 0.0:
+            return math.inf
+        L = self.veh_lf + self.veh_lr
+        den = L + self.understeer_coeff(0.0) * v * v
+        ok = lambda a: (L + self.understeer_coeff(a) * v * v) >= den / self.brake_ratio_max
+        lo, hi = -self.veh_amax, 0.0
+        if ok(lo):
+            return -lo
+        for _ in range(40):                      # bisection on the decel
+            mid = 0.5 * (lo + hi)
+            if ok(mid):
+                hi = mid
+            else:
+                lo = mid
+        return -hi
+
+    def brake_limit(self, v):
+        """stable_decel(v) from a table precomputed at start."""
+        if self.brake_ratio_max <= 0.0:
+            return math.inf
+        return float(np.interp(v, self.brake_vgrid, self.brake_alim))
 
     # -----------------------------------------------------------
     # Callbacks
@@ -1677,6 +1736,13 @@ class MPCNode(Node):
         dp("speed_ay_max", 0.0)
         dp("speed_ax_max", 7.0)
         dp("speed_dec_max", 8.0)
+        dp("speed_brake_gain_ratio_max", 0.0)
+        dp("veh_lf", 0.15875)
+        dp("veh_cg_height", 0.074)
+        dp("veh_mu", 1.0489)
+        dp("veh_C_Sf", 4.718)
+        dp("veh_C_Sr", 5.4562)
+        dp("veh_a_max", 9.51)
         dp("avoid_ay_max", 0.0)
         dp("avoid_speed", 1.5)
         dp("avoid_tight_speed", 1.0)
