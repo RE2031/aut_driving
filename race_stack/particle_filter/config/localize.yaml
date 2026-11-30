@@ -7,6 +7,8 @@ particle_filter:
     update_on_scan: true
     # best-effort (sensor-data) QoS for scan/odometry, and a timing log every 2 s
     sensor_qos: true
+    # motion between scans: 'pose' = EKF pose differences, 'twist' = EKF velocity x dt
+    motion_source: 'pose'
     timing_log_period: 2.0
     # range data downsampling
     angle_step: 9

@@ -99,6 +99,8 @@ class ParticleFiler(Node):
         #        arrived last (scan and motion can then be tens of ms apart).
         self.declare_parameter('update_on_scan', True)
         self.declare_parameter('sensor_qos', True)
+        # motion between scans from odometry 'pose' differences (original) or 'twist' (velocity)
+        self.declare_parameter('motion_source', 'pose')
         # log rate / compute time / input age every N seconds (0 = off)
         self.declare_parameter('timing_log_period', 2.0)
         self.declare_parameter('odometry_topic')
@@ -117,6 +119,7 @@ class ParticleFiler(Node):
         self.DO_VIZ               = self.get_parameter('viz').value
         self.UPDATE_ON_SCAN       = bool(self.get_parameter('update_on_scan').value)
         self.SENSOR_QOS           = bool(self.get_parameter('sensor_qos').value)
+        self.MOTION_SOURCE        = str(self.get_parameter('motion_source').value).lower()
         self.TIMING_PERIOD        = float(self.get_parameter('timing_log_period').value)
         self.tm = {'n': 0, 'mcl': 0.0, 'total': 0.0, 'age': 0.0, 'age_max': 0.0, 't0': time.time()}
 
@@ -155,6 +158,7 @@ class ParticleFiler(Node):
         self.state_lock = Lock()
         self.odom_hist = deque(maxlen=100)   # (t, x, y, theta) of the odometry input
         self.scan_odom_pose = None           # odometry pose at the last scan used
+        self.last_scan_t = None              # stamp of the last scan used [s]
 
         # cache this to avoid memory allocation in motion model
         self.local_deltas = np.zeros((self.MAX_PARTICLES, 3))
@@ -399,11 +403,35 @@ class ParticleFiler(Node):
             if pose is None:
                 return
             if self.scan_odom_pose is not None:
-                self.odometry_data = self.local_motion(self.scan_odom_pose, pose)
+                if self.MOTION_SOURCE == 'twist':
+                    self.odometry_data = self.twist_motion(self.last_scan_t, t)
+                else:
+                    self.odometry_data = self.local_motion(self.scan_odom_pose, pose)
                 self.last_stamp = msg.header.stamp
                 self.odom_initialized = True
             self.scan_odom_pose = pose
+            self.last_scan_t = t
             self.update()
+
+    def twist_motion(self, t0, t1):
+        '''
+        Motion between two scan times from the odometry VELOCITY (vx, vy, yaw rate),
+        integrated over [t0, t1] in the car frame at t0. Under noisy odometry/IMU the EKF's
+        integrated pose can jump (measured: 2.4 m in one message) while its velocity stays
+        sane; pose differences pass every jump straight into all particles at once.
+        '''
+        dt = t1 - t0
+        if dt <= 0.0 or not self.odom_hist:
+            return np.zeros(3)
+        h = [r for r in self.odom_hist if t0 < r[0] <= t1]
+        if not h:   # no odometry message inside the interval: use the newest one
+            h = [self.odom_hist[-1]]
+        vx = float(np.mean([r[4] for r in h]))
+        vy = float(np.mean([r[5] for r in h]))
+        wz = float(np.mean([r[6] for r in h]))
+        dth = wz * dt
+        c, s_ = np.cos(0.5 * dth), np.sin(0.5 * dth)     # midpoint heading
+        return np.array([(c * vx - s_ * vy) * dt, (s_ * vx + c * vy) * dt, dth])
 
     @staticmethod
     def local_motion(a, b):
@@ -447,8 +475,10 @@ class ParticleFiler(Node):
         self.current_speed = msg.twist.twist.linear.x
 
         t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        tw = msg.twist.twist
         if not self.odom_hist or t > self.odom_hist[-1][0]:
-            self.odom_hist.append((t, pose[0], pose[1], pose[2]))
+            self.odom_hist.append((t, pose[0], pose[1], pose[2],
+                                   tw.linear.x, tw.linear.y, tw.angular.z))
         if self.UPDATE_ON_SCAN:
             if self.last_pose is None:
                 self.get_logger().info('...Received first Odometry message')
