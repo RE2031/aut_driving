@@ -23,6 +23,7 @@
 # ros2 python
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 
 # libraries
 import numpy as np
@@ -97,6 +98,9 @@ class ParticleFiler(Node):
         # false: original behaviour, one step per odometry message using whatever scan
         #        arrived last (scan and motion can then be tens of ms apart).
         self.declare_parameter('update_on_scan', True)
+        self.declare_parameter('sensor_qos', True)
+        # log rate / compute time / input age every N seconds (0 = off)
+        self.declare_parameter('timing_log_period', 2.0)
         self.declare_parameter('odometry_topic')
 
         # parameters
@@ -112,6 +116,9 @@ class ParticleFiler(Node):
         self.PUBLISH_ODOM         = self.get_parameter('publish_odom').value
         self.DO_VIZ               = self.get_parameter('viz').value
         self.UPDATE_ON_SCAN       = bool(self.get_parameter('update_on_scan').value)
+        self.SENSOR_QOS           = bool(self.get_parameter('sensor_qos').value)
+        self.TIMING_PERIOD        = float(self.get_parameter('timing_log_period').value)
+        self.tm = {'n': 0, 'mcl': 0.0, 'total': 0.0, 'age': 0.0, 'age_max': 0.0, 't0': time.time()}
 
         # sensor model constants
         self.Z_SHORT   = self.get_parameter('z_short').value
@@ -190,16 +197,24 @@ class ParticleFiler(Node):
         self.pub_tf = TransformBroadcaster(self)
 
         # these topics are to receive data from the racecar
+        # Sensor-data QoS (best effort, newest sample) for scan and odometry: the filter only
+        # wants the newest of each. With reliable QoS a subscriber can be held ~10 samples
+        # behind for a whole run (measured in TSPC: poses 200 ms late in 5 of 12 launches).
+        if self.SENSOR_QOS:
+            scan_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+            odom_qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
+        else:
+            scan_qos, odom_qos = 1, 1
         self.laser_sub = self.create_subscription(
             LaserScan,
             self.get_parameter('scan_topic').value,
             self.lidarCB,
-            1)
+            scan_qos)
         self.odom_sub = self.create_subscription(
             Odometry,
             self.get_parameter('odometry_topic').value,
             self.odomCB,
-            1)
+            odom_qos)
         self.pose_sub = self.create_subscription(
             PoseWithCovarianceStamped,
             '/initialpose',
@@ -798,6 +813,8 @@ class ParticleFiler(Node):
                 self.iters += 1
 
                 t1 = time.time()
+                st = self.last_stamp
+                age = (t1 - (st.sec + st.nanosec * 1e-9)) * 1e3 if st is not None else 0.0
                 observation = np.copy(self.downsampled_ranges).astype(np.float32)
                 action = np.copy(self.odometry_data)
                 self.odometry_data = np.zeros(3)
@@ -824,6 +841,26 @@ class ParticleFiler(Node):
                     pass
 
                 self.visualize()
+                self.note_timing(t1, t2, time.time(), age)
+
+    def note_timing(self, t1, t2, t3, age_ms):
+        '''Diagnostics: updates/s, MCL and total time per update, age of the input at start.'''
+        if self.TIMING_PERIOD <= 0.0:
+            return
+        tm = self.tm
+        tm['n'] += 1
+        tm['mcl'] += t2 - t1
+        tm['total'] += t3 - t1
+        tm['age'] += age_ms
+        tm['age_max'] = max(tm['age_max'], age_ms)
+        span = t3 - tm['t0']
+        if span >= self.TIMING_PERIOD:
+            n = tm['n']
+            self.get_logger().info(
+                f"timing: {n / span:.1f} updates/s | MCL {1e3 * tm['mcl'] / n:.1f} ms, "
+                f"total {1e3 * tm['total'] / n:.1f} ms per update | input age at start "
+                f"{tm['age'] / n:.0f} ms (max {tm['age_max']:.0f})")
+            self.tm = {'n': 0, 'mcl': 0.0, 'total': 0.0, 'age': 0.0, 'age_max': 0.0, 't0': t3}
 
 # import argparse
 # import sys

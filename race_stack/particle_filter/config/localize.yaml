@@ -5,6 +5,9 @@ particle_filter:
     odometry_topic: '/early_fusion/odom'
     # one MCL step per scan, odometry interpolated to the scan stamp (false = per odom msg)
     update_on_scan: true
+    # best-effort (sensor-data) QoS for scan/odometry, and a timing log every 2 s
+    sensor_qos: true
+    timing_log_period: 2.0
     # range data downsampling
     angle_step: 9
     max_particles: 3000
@@ -13,8 +16,8 @@ particle_filter:
     viz: 1
     max_viz_particles: 60
     # ray marching method
-    range_method: 'rm'
-    theta_discretization: 112
+    range_method: 'glt'
+    theta_discretization: 360
     # range data filtering
     max_range: 30
     fine_timing: 0
