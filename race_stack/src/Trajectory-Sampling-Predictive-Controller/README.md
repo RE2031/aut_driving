@@ -150,7 +150,7 @@ python3 race_eval.py ../tspc_controller/tspc_controller/tspc_node.py ../config/t
 python3 offline_eval.py ../tspc_controller/tspc_controller/tspc_node.py ../config/tspc_params.yaml --seeds 0-9
 ```
 
-The scripts use workspace paths that are hard-coded to `/home/misys/forza_ws/race_stack` (`WS` in `offline_eval.py`). Adjust them for your machine.
+The tools locate `race_stack` relative to their checkout. Set `FORZA_RACE_STACK` to use a different workspace. Pass `--results-jsonl <path>` to `race_eval.py` to save one record per seed, including the pose and measured speed immediately before a collision.
 
 ## Author
 
