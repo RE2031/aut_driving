@@ -101,6 +101,11 @@ class ParticleFiler(Node):
         self.declare_parameter('sensor_qos', True)
         # motion between scans from odometry 'pose' differences (original) or 'twist' (velocity)
         self.declare_parameter('motion_source', 'pose')
+        # global localisation from the first scan when no /initialpose has been given
+        self.declare_parameter('auto_init', False)
+        self.declare_parameter('auto_init_stride_px', 3)        # candidate grid spacing [map px]
+        self.declare_parameter('auto_init_headings', 72)        # candidate headings over 360 deg
+        self.declare_parameter('auto_init_hypotheses', 3)       # distinct poses particles start around
         # log rate / compute time / input age every N seconds (0 = off)
         self.declare_parameter('timing_log_period', 2.0)
         self.declare_parameter('odometry_topic')
@@ -120,6 +125,11 @@ class ParticleFiler(Node):
         self.UPDATE_ON_SCAN       = bool(self.get_parameter('update_on_scan').value)
         self.SENSOR_QOS           = bool(self.get_parameter('sensor_qos').value)
         self.MOTION_SOURCE        = str(self.get_parameter('motion_source').value).lower()
+        self.AUTO_INIT            = bool(self.get_parameter('auto_init').value)
+        self.AUTO_STRIDE          = max(int(self.get_parameter('auto_init_stride_px').value), 1)
+        self.AUTO_HEADINGS        = max(int(self.get_parameter('auto_init_headings').value), 8)
+        self.AUTO_HYP             = max(int(self.get_parameter('auto_init_hypotheses').value), 1)
+        self.pose_initialized = False   # set by /initialpose or by auto_init
         self.TIMING_PERIOD        = float(self.get_parameter('timing_log_period').value)
         self.tm = {'n': 0, 'mcl': 0.0, 'total': 0.0, 'age': 0.0, 'age_max': 0.0, 't0': time.time()}
 
@@ -394,6 +404,9 @@ class ParticleFiler(Node):
         self.downsampled_ranges = r
         self.lidar_initialized = True
 
+        if self.AUTO_INIT and not self.pose_initialized and self.map_initialized:
+            self.global_scan_init(msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9)
+
         if self.UPDATE_ON_SCAN:
             # The scan is the measurement, so the motion fed to MCL must end exactly at the
             # scan's stamp. Odometry is interpolated to that instant; the estimate is then
@@ -526,6 +539,7 @@ class ParticleFiler(Node):
         Initialize particles in the general region of the provided pose.
         '''
         self.get_logger().info('SETTING POSE')
+        self.pose_initialized = True
         self.get_logger().info(str([pose.position.x, pose.position.y]))
         self.state_lock.acquire()
         self.weights = np.ones(self.MAX_PARTICLES) / float(self.MAX_PARTICLES)
@@ -533,6 +547,102 @@ class ParticleFiler(Node):
         self.particles[:,1] = pose.position.y + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
         self.particles[:,2] = Utils.quaternion_to_angle(pose.orientation) + np.random.normal(loc=0.0,scale=0.4,size=self.MAX_PARTICLES)
         self.state_lock.release()
+
+    def score_poses(self, poses, obs, batch=20000):
+        '''Sensor-model likelihood of the current scan from each (laser) pose, in batches.'''
+        n_rays = self.downsampled_angles.shape[0]
+        out = np.zeros(poses.shape[0])
+        for a in range(0, poses.shape[0], batch):
+            q = np.ascontiguousarray(poses[a:a + batch], dtype=np.float32)
+            rng = np.zeros(q.shape[0] * n_rays, dtype=np.float32)
+            w = np.zeros(q.shape[0], dtype=np.float64)
+            self.range_method.calc_range_repeat_angles(q, self.downsampled_angles, rng)
+            self.range_method.eval_sensor_model(obs, rng, w, n_rays, q.shape[0])
+            out[a:a + batch] = w
+        return out
+
+    def global_scan_init(self, scan_t=0.0):
+        '''
+        Global localisation from one scan: score candidate poses over the whole free space
+        of the map (every auto_init_stride_px pixel x auto_init_headings headings) with the
+        filter's own sensor model, refine the best distinct ones locally, and start the
+        particles around the best auto_init_hypotheses of them, weighted by likelihood.
+        Uses no prior knowledge of where the car is - nothing map- or start-specific.
+        A /initialpose (RViz "2D Pose Estimate") still overrides it at any time.
+        '''
+        t0 = time.time()
+        obs = np.copy(self.downsampled_ranges).astype(np.float32)
+        rows, cols = np.where(self.permissible_region == 1)
+        k = (rows % self.AUTO_STRIDE == 0) & (cols % self.AUTO_STRIDE == 0)
+        rows, cols = rows[k], cols[k]
+        n_h = self.AUTO_HEADINGS
+        cand = np.zeros((rows.size * n_h, 3))
+        cand[:, 0] = np.repeat(cols, n_h)      # same pixel convention as initialize_global
+        cand[:, 1] = np.repeat(rows, n_h)
+        cand[:, 2] = np.tile(np.arange(n_h) * (2.0 * np.pi / n_h), rows.size)
+        Utils.map_to_world(cand, self.map_info)
+        score = self.score_poses(cand, obs)
+
+        # distinct hypotheses: best candidates more than 1 m or 30 deg apart
+        order = np.argsort(score)[::-1]
+        hyps = []
+        for i in order[:2000]:
+            c = cand[i]
+            if all(np.hypot(c[0] - h[0], c[1] - h[1]) > 1.0 or
+                   abs(np.arctan2(np.sin(c[2] - h[2]), np.cos(c[2] - h[2]))) > np.radians(30)
+                   for h, _ in hyps):
+                hyps.append((c.copy(), score[i]))
+            if len(hyps) >= self.AUTO_HYP:
+                break
+
+        # local refinement around each: +-1.5 grid steps in x/y, +-1 heading step
+        res = self.map_info.resolution
+        step = self.AUTO_STRIDE * res
+        dx = np.linspace(-1.5 * step, 1.5 * step, 7)
+        dth = np.linspace(-2.0 * np.pi / n_h, 2.0 * np.pi / n_h, 9)
+        # second, fine pass: +-0.12 m in 2 cm, +-3 deg in 0.5 deg (the coarse grid alone left
+        # the start pose 0.14 m off, and a tight particle cloud then stayed on the wrong spot)
+        fx = np.linspace(-0.12, 0.12, 13)
+        fth = np.radians(np.linspace(-3.0, 3.0, 13))
+        refined = []
+        for c, _ in hyps:
+            for gxs, gths in ((dx, dth), (fx, fth)):
+                gx, gy, gt = np.meshgrid(gxs, gxs, gths, indexing='ij')
+                loc = np.stack([c[0] + gx.ravel(), c[1] + gy.ravel(), c[2] + gt.ravel()], axis=1)
+                sc = self.score_poses(loc, obs)
+                j = int(np.argmax(sc))
+                c = loc[j]
+            refined.append((c, sc[j]))
+        refined.sort(key=lambda h: -h[1])
+
+        w = np.array([h[1] for h in refined]) ** self.INV_SQUASH_FACTOR
+        w = w / w.sum() if w.sum() > 0 else np.full(len(refined), 1.0 / len(refined))
+        counts = np.random.multinomial(self.MAX_PARTICLES, w)
+        parts = []
+        for (pose, _), n in zip(refined, counts):
+            if n == 0:
+                continue
+            pp = np.zeros((n, 3))
+            # wide enough that the first sensor updates (car still parked) can settle on the
+            # true optimum, narrow enough to stay on this hypothesis
+            pp[:, 0] = pose[0] + np.random.normal(0.0, 0.10, n)
+            pp[:, 1] = pose[1] + np.random.normal(0.0, 0.10, n)
+            pp[:, 2] = pose[2] + np.random.normal(0.0, 0.05, n)
+            parts.append(pp)
+        self.state_lock.acquire()
+        self.particles = np.concatenate(parts)[:self.MAX_PARTICLES]
+        self.particles[:, 2] = np.mod(self.particles[:, 2] + np.pi, 2.0 * np.pi) - np.pi
+        self.weights = np.ones(self.MAX_PARTICLES) / float(self.MAX_PARTICLES)
+        self.state_lock.release()
+        self.pose_initialized = True
+
+        best = refined[0][0]
+        ratio = (np.log10(refined[0][1]) - np.log10(refined[1][1])) if len(refined) > 1 and refined[1][1] > 0 else float('inf')
+        self.get_logger().info(
+            f'AUTO INIT: {cand.shape[0]} candidates in {time.time() - t0:.1f} s -> laser pose '
+            f'({best[0]:.2f}, {best[1]:.2f}, {np.degrees(best[2]):.0f} deg); '
+            f'best vs 2nd hypothesis likelihood 10^{ratio:.1f}; particle split {list(counts)}; '
+            f'scan stamp {scan_t:.3f}')
 
     def initialize_global(self):
         '''

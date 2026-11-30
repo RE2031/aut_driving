@@ -11,6 +11,8 @@ particle_filter:
     # 'pose' = EKF integrated-pose differences (original; that pose jumps under noise)
     motion_source: 'twist'
     timing_log_period: 2.0
+    # find the initial pose from the first scan (global scan matching) when no /initialpose is given
+    auto_init: true
     # range data downsampling
     angle_step: 9
     max_particles: 3000
