@@ -84,6 +84,7 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
     obs_hist = collections.deque(maxlen=obs_delay + 1)
     cmd_q = collections.deque([(0.0, 0.0)] * cmd_delay)
     vmax = 0.0
+    vover = 0.0   # how far above the planned speed profile the car got (catches 'fast because it did not brake')
     dd = []
     jumps = []
     stop_t = [0.0, []]
@@ -114,6 +115,8 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
             od.pose.pose.orientation.w = math.cos(th / 2)
             od.twist.twist.linear.x = float(obs['linear_vels_x'][0])
             od.twist.twist.linear.y = float(obs['linear_vels_y'][0])
+            # steer_predict_yaw_rate: measured reads this (the live EKF publishes it)
+            od.twist.twist.angular.z = float(obs['ang_vels_z'][0])
             node.pose_update(od)
             m = node.drive_pub.last
             cmd_q.append((m.drive.steering_angle, m.drive.speed))
@@ -127,6 +130,7 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
             px, py = od.pose.pose.position.x, od.pose.pose.position.y
             i = int(np.argmin((wp[:, 1] - px) ** 2 + (wp[:, 2] - py) ** 2))
             s = node.s[i]
+            vover = max(vover, float(obs['linear_vels_x'][0]) - float(node.speed_profile[i]))
             if node.mode == 'FOLLOW':
                 dd.append(float(np.dot([px - wp[i, 1], py - wp[i, 2]], node.nrm[i])))
             if s_prev is not None:
@@ -157,7 +161,7 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
     node.destroy_node()
     env.close()
     drms = round(float(np.sqrt(np.mean(np.square(dd)))), 3) if dd else None
-    return {'result': result, 'laps': lap_times, 'vmax': round(vmax, 2), 'fan': fan, 'drms': drms, 'jumps': jumps[:5], 'stop': round(stop_t[0], 2),
+    return {'result': result, 'laps': lap_times, 'vmax': round(vmax, 2), 'vover': round(vover, 2), 'fan': fan, 'drms': drms, 'jumps': jumps[:5], 'stop': round(stop_t[0], 2),
             'stops': [(a, round(b - a + 0.02, 2), c) for a, b, c in stop_t[1]][:8],
             'recipes': recipes}
 
@@ -193,7 +197,7 @@ def main():
         r = run(mod, sp, a.laps, a.tmax, a.verbose, a.obs_delay, a.cmd_delay, a.live)
         flying = r['laps'][1:]
         print(f"seed={seed} {r['result']} laps={r['laps']} best_flying="
-              f"{min(flying) if flying else None} vmax={r['vmax']} fan_override={r['fan']} d_rms={r['drms']} s_jumps={r['jumps']} stop_time={r['stop']} stops(t,dur,s)={r['stops']}", flush=True)
+              f"{min(flying) if flying else None} vmax={r['vmax']} overspeed={r['vover']} fan_override={r['fan']} d_rms={r['drms']} s_jumps={r['jumps']} stop_time={r['stop']} stops(t,dur,s)={r['stops']}", flush=True)
     rclpy.shutdown()
 
 
