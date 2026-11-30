@@ -14,9 +14,10 @@
 #   NOISE=off|low|medium|high  noisy odom/IMU for the EKF (loc_eval noise_injector). The stack's
 #                          launch files are untouched: its EKF is stopped and a test-only EKF
 #                          with the same ekf_sim.yaml reads /noisy/odom and /noisy/imu instead.
+#   INIT=1|0               0 = do not publish /initialpose (the PF must find itself: auto_init)
 #   EVAL=1|0               0 = no loc_eval / rtf monitor (only race stack + race manager, like a manual run)
 OUT=$1; SRC=$2; DUR=$3; NOBS=$4; SEED=$5
-ORDER=${ORDER:-tspc_first}; RVIZ=${RVIZ:-1}; BAG=${BAG:-0}; EVAL=${EVAL:-1}; NOISE=${NOISE:-}
+ORDER=${ORDER:-tspc_first}; RVIZ=${RVIZ:-1}; BAG=${BAG:-0}; EVAL=${EVAL:-1}; NOISE=${NOISE:-}; INIT=${INIT:-1}
 TSPC_PARAMS=${TSPC_PARAMS:-tspc_params_fast.yaml}; MAP=${MAP:-berlin}
 TOOLS=$(cd "$(dirname "$0")" && pwd)
 REPO=$HOME/forza_ws
@@ -32,7 +33,7 @@ sleep 1
 # which code was this? (the comparison is meaningless without it)
 cat > meta.json <<META
 {"pose_source": "$SRC", "duration_s": $DUR, "num_obstacles": $NOBS, "seed": $SEED,
- "order": "$ORDER", "rviz": $RVIZ, "eval": $EVAL, "noise": "$NOISE", "tspc_params": "$TSPC_PARAMS", "map": "$MAP",
+ "order": "$ORDER", "rviz": $RVIZ, "eval": $EVAL, "noise": "$NOISE", "init": $INIT, "tspc_params": "$TSPC_PARAMS", "map": "$MAP",
  "commit": "$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null)",
  "dirty": "$(git -C "$REPO" status --porcelain 2>/dev/null | grep -v '^??' | wc -l)",
  "started": "$(date -Iseconds)"}
@@ -56,7 +57,7 @@ if [ -n "$NOISE" ] && [ "$NOISE" != "off" ]; then
 fi
 # seed the particle filter at the simulator start pose (= RViz "2D Pose Estimate");
 # -w 2 waits until both the bridge and the PF are listening, or the message is lost
-ros2 topic pub --once -w 2 /initialpose geometry_msgs/msg/PoseWithCovarianceStamped \
+[ "$INIT" = "1" ] && ros2 topic pub --once -w 2 /initialpose geometry_msgs/msg/PoseWithCovarianceStamped \
   "{header: {frame_id: map}, pose: {pose: {position: {x: 0.5, y: 1.25}, orientation: {z: -0.3428978, w: 0.9393727}}}}" > /dev/null 2>&1
 sleep 3
 if [ "$EVAL" = "1" ]; then

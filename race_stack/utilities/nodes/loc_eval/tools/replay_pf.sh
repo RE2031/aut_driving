@@ -11,6 +11,10 @@
 #   NOISE   off | low | medium | high  (loc_eval noise_injector between bag and EKF)
 #   e.g. replay_pf.sh ~/shared_dir/dev_notes/data/bags/ref_berlin_obs0_gt_8laps /tmp/replay/twist_low low motion_source:=twist
 #
+# options (environment): NO_INIT=1  do not publish /initialpose (test the PF's auto_init)
+#                        START=<s>  start playback this many seconds into the bag
+#                        DUR=<s>    play only this long (default: to the end)
+#
 # The PF is seeded at the first GT pose of the bag (what RViz "2D Pose Estimate" does
 # at the start grid). Results: OUT_DIR/loc_eval_*.json (use the 'pf' stream, aligned
 # errors - receive-time errors are meaningless in replay), OUT_DIR/pf.log (timing).
@@ -31,7 +35,7 @@ SIM=(-p use_sim_time:=true)
 OVR=(); for o in "${PF_OVR[@]}"; do OVR+=(-p "$o"); done
 
 cat > meta.json <<META
-{"bag": "$BAG", "noise": "$NOISE", "pf_overrides": "${PF_OVR[*]}",
+{"bag": "$BAG", "noise": "$NOISE", "pf_overrides": "${PF_OVR[*]}", "no_init": "${NO_INIT:-0}", "start": "${START:-0}",
  "commit": "$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null)",
  "dirty": "$(git -C "$REPO" status --porcelain 2>/dev/null | grep -v '^??' | wc -l)",
  "started": "$(date -Iseconds)"}
@@ -81,10 +85,14 @@ while rd.has_next():
         break
 PY
 )
-ros2 topic pub --once -w 1 /initialpose geometry_msgs/msg/PoseWithCovarianceStamped "$INIT" > /dev/null 2>&1
+if [ "${NO_INIT:-0}" != "1" ]; then
+  ros2 topic pub --once -w 1 /initialpose geometry_msgs/msg/PoseWithCovarianceStamped "$INIT" > /dev/null 2>&1
+fi
 sleep 1
 
-ros2 bag play "$BAG" --clock 100 --topics /scan /car_state/odom_GT /vesc/sensors/imu/raw > play.log 2>&1
+TMO=(); [ -n "${DUR:-}" ] && TMO=(timeout --signal=INT "$DUR")   # humble's bag play has no duration option
+"${TMO[@]}" ros2 bag play "$BAG" --clock 100 --start-offset "${START:-0}" \
+  --topics /scan /car_state/odom_GT /vesc/sensors/imu/raw > play.log 2>&1
 sleep 2
 pkill -INT -f "ros-args" 2>/dev/null     # the nodes themselves (ros2 run wrappers do not forward)
 for i in $(seq 1 10); do pgrep -f "loc_eval_node" > /dev/null || break; sleep 1; done
