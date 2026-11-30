@@ -22,6 +22,7 @@ setup(
     entry_points={
         'console_scripts': [
             'loc_eval_node = loc_eval.loc_eval_node:main',
+            'noise_injector_node = loc_eval.noise_injector_node:main',
         ],
     },
 )

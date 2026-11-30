@@ -11,9 +11,12 @@
 #   BAG=0|1                record /scan, GT, /drive, obstacles, TSPC markers to OUT_DIR/bag
 #   TSPC_PARAMS=file.yaml  TSPC parameter file (default tspc_params_fast.yaml)
 #   MAP=berlin
+#   NOISE=off|low|medium|high  noisy odom/IMU for the EKF (loc_eval noise_injector). The stack's
+#                          launch files are untouched: its EKF is stopped and a test-only EKF
+#                          with the same ekf_sim.yaml reads /noisy/odom and /noisy/imu instead.
 #   EVAL=1|0               0 = no loc_eval / rtf monitor (only race stack + race manager, like a manual run)
 OUT=$1; SRC=$2; DUR=$3; NOBS=$4; SEED=$5
-ORDER=${ORDER:-tspc_first}; RVIZ=${RVIZ:-1}; BAG=${BAG:-0}; EVAL=${EVAL:-1}
+ORDER=${ORDER:-tspc_first}; RVIZ=${RVIZ:-1}; BAG=${BAG:-0}; EVAL=${EVAL:-1}; NOISE=${NOISE:-}
 TSPC_PARAMS=${TSPC_PARAMS:-tspc_params_fast.yaml}; MAP=${MAP:-berlin}
 TOOLS=$(cd "$(dirname "$0")" && pwd)
 REPO=$HOME/forza_ws
@@ -29,7 +32,7 @@ sleep 1
 # which code was this? (the comparison is meaningless without it)
 cat > meta.json <<META
 {"pose_source": "$SRC", "duration_s": $DUR, "num_obstacles": $NOBS, "seed": $SEED,
- "order": "$ORDER", "rviz": $RVIZ, "eval": $EVAL, "tspc_params": "$TSPC_PARAMS", "map": "$MAP",
+ "order": "$ORDER", "rviz": $RVIZ, "eval": $EVAL, "noise": "$NOISE", "tspc_params": "$TSPC_PARAMS", "map": "$MAP",
  "commit": "$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null)",
  "dirty": "$(git -C "$REPO" status --porcelain 2>/dev/null | grep -v '^??' | wc -l)",
  "started": "$(date -Iseconds)"}
@@ -40,6 +43,17 @@ ros2 launch stack_master base_system_launch.xml map_name:=$MAP pose_source:=$SRC
 PIDS+=($!)
 sleep 15
 [ "$RVIZ" = "0" ] && pkill -9 rviz2
+if [ -n "$NOISE" ] && [ "$NOISE" != "off" ]; then
+  ros2 launch loc_eval noise_injector_launch.xml level:=$NOISE seed:=$SEED > noise.log 2>&1 &
+  PIDS+=($!)
+  for p in $(pgrep -f "__node:=ekf_filter_node"); do kill -INT "$p"; done
+  sleep 1
+  ros2 run robot_localization ekf_node --ros-args -r __node:=ekf_filter_node \
+    --params-file "$(ros2 pkg prefix state_estimation)/share/state_estimation/config/ekf_sim.yaml" \
+    -p odom0:=/noisy/odom -p imu0:=/noisy/imu -r /odometry/filtered:=/early_fusion/odom > ekf_noisy.log 2>&1 &
+  PIDS+=($!)
+  sleep 2
+fi
 # seed the particle filter at the simulator start pose (= RViz "2D Pose Estimate");
 # -w 2 waits until both the bridge and the PF are listening, or the message is lost
 ros2 topic pub --once -w 2 /initialpose geometry_msgs/msg/PoseWithCovarianceStamped \
@@ -53,7 +67,8 @@ if [ "$EVAL" = "1" ]; then
 fi
 if [ "$BAG" = "1" ]; then
   ros2 bag record -o "$OUT/bag" /scan /car_state/odom_GT /car_state/odom /drive \
-    /sim/obstacles /tspc_obstacles_marker /sim/lap_count /tspc/debug_steer > /dev/null 2>&1 &
+    /sim/obstacles /tspc_obstacles_marker /sim/lap_count /tspc/debug_steer \
+    /early_fusion/odom /noisy/odom /noisy/imu /vesc/sensors/imu/raw /pf/viz/inferred_pose > /dev/null 2>&1 &
   PIDS+=($!)
 fi
 sleep 2
