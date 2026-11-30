@@ -144,6 +144,15 @@ tspc_node:
     # Stanley 횡오차 항(경로 접근 각도) 상한 [deg]. 저속 출발에서 0.9 m 오프셋에 ~70°로
     # 들어가라고 해서 레이스라인을 지나쳐 흔들리던 것을 줄인다.
     stanley_max_intercept_deg: 30.0
+    # hairpin 진입 진동 대책 (2026-11-30, 개발 노트 hairpin_oscillation):
+    # 강한 제동 중 조향하면 이 차는 하중 이동으로 yaw 응답이 수 배가 되거나 스스로 불안정해진다.
+    # 그 과회전을 Stanley 가 되돌리며 조향이 크게 출렁이면 조향 서보(3.2 rad/s)가 못 따라가
+    # 위상이 17-42 deg 더 늦어지고 발산한다.
+    #  - 제동 안정 한계: 제동이 조향 대비 yaw 이득을 정속의 3배 이상으로 키우지 않게 감속을 제한
+    #  - heading 게인 0.7: 같은 오차에 요구 조향 진폭을 줄여 서보 한계 영역에 덜 들어가게
+    # 검증 배치(seed 3 x 장애물 0/1/3/5, pf): 평균 랩 0개 0.3 -> 6.0, 1개 0 -> 3.3, 3개 0.3 -> 2.0, 5개 0 -> 1.7
+    speed_brake_gain_ratio_max: 3.0
+    stanley_k_heading: 0.7
     speed_ay_max: 8.0
     safety_mode: "path"
     avoid_speed: 1.5
