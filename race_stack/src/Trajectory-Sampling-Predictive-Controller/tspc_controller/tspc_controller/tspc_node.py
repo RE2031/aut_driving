@@ -235,12 +235,13 @@ class MPCNode(Node):
         self.speed_profile = self.waypoints[:, 5] * self.speed_scale
 
         self.build_raceline_geometry()
+        self.load_wall_map()            # before the speed profile: the sight-distance limit uses the map
+        self.sight_dist = self.compute_sight_distance() if self.sight_decel > 0.0 else None
         self.speed_profile = self.limit_speed_profile(self.speed_profile, np.abs(self.waypoints[:, 4]))
         self.get_logger().info(
             f"Speed profile: max {self.speed_profile.max():.2f} m/s, min {self.speed_profile.min():.2f} m/s, "
             f"est. lap {np.sum(self.seg_len / np.maximum(self.speed_profile, 0.1)):.2f} s")
 
-        self.load_wall_map()
         self.show_waypoints()
 
         self.get_logger().info("Raceline-follow / DP obstacle-avoidance node initialized.")
@@ -353,6 +354,10 @@ class MPCNode(Node):
         # 제동 안정 한계: 제동 하중 이동으로 조향 대비 yaw 이득이 정속의 이 배수를 넘지 않는 감속만
         # 속도 프로파일에 허용한다 (0 = 끔). 차량 값은 시뮬레이터 sim_params.yaml 과 같게 둔다.
         self.brake_ratio_max = float(gp("speed_brake_gain_ratio_max"))
+        self.sight_decel = float(gp("speed_sight_decel"))
+        self.sight_react_t = float(gp("speed_sight_react_time"))
+        self.sight_max_range = float(gp("sight_max_range"))
+        self.sight_dist = None
         self.veh_lf = float(gp("veh_lf"))
         self.veh_lr = self.settings.wheelbase - self.veh_lf
         self.veh_h = float(gp("veh_cg_height"))
@@ -412,6 +417,12 @@ class MPCNode(Node):
         if self.ay_max <= 0.0:
             return v
         v = np.minimum(v, np.sqrt(self.ay_max / np.maximum(kappa, 1e-4)))
+        if self.sight_dist is not None:
+            # Drive so that an obstacle that comes into view at the end of the sight distance can still
+            # be stopped for: v*t_r + v^2/(2a) <= S_vis  ->  v <= -a*t_r + sqrt((a*t_r)^2 + 2*a*S_vis)
+            a, tr = self.sight_decel, self.sight_react_t
+            v_sight = -a * tr + np.sqrt((a * tr) ** 2 + 2.0 * a * self.sight_dist)
+            v = np.minimum(v, np.maximum(v_sight, self.settings.min_speed))
         n = len(v)
         ds = self.seg_len
         for _ in range(2):
@@ -424,6 +435,44 @@ class MPCNode(Node):
                 dec = min(self.dec_max, self.brake_limit(v[a]))
                 v[a] = min(v[a], math.sqrt(v[b] ** 2 + 2.0 * dec * ds[a]))
         return np.clip(v, self.settings.min_speed, self.settings.max_speed)
+
+    def compute_sight_distance(self):
+        """
+        For every raceline point: how far ahead along the raceline the LiDAR can see, from the
+        static map. The LiDAR sits lidar_x_offset ahead on the raceline heading; a raceline point is
+        visible when the straight line to it stays in free space (wall distance > half a cell).
+        The sight distance ends at the first raceline point that is hidden (capped at sight_max_range).
+        Corners whose inside wall hides what is behind them get a short sight distance, whatever the map.
+        """
+        n = len(self.waypoints)
+        cap = self.sight_max_range
+        if self.wall_dist is None:
+            self.get_logger().warn("Sight-distance speed limit needs the map; disabled")
+            return None
+        x, y, psi = self.waypoints[:, 1], self.waypoints[:, 2], self.waypoints[:, 3]
+        step = 0.5 * self.map_res
+        out = np.full(n, cap)
+        m_ahead = int(math.ceil(cap / self.ds_mean)) + 1
+        for i in range(n):
+            lx = x[i] + self.lidar_x_offset * math.cos(psi[i])
+            ly = y[i] + self.lidar_x_offset * math.sin(psi[i])
+            idx = (i + np.arange(1, m_ahead)) % n
+            arc = np.cumsum(self.seg_len[(i + np.arange(0, m_ahead - 1)) % n])
+            tx, ty = x[idx] - lx, y[idx] - ly
+            length = np.hypot(tx, ty)
+            k = int(math.ceil(length.max() / step)) + 1
+            t = np.linspace(0.0, 1.0, k)[1:-1]
+            px = lx + tx[:, None] * t[None, :]
+            py = ly + ty[:, None] * t[None, :]
+            # samples beyond each segment's own length repeat its end point, which is on the raceline
+            free = self.map_wall_distance(np.stack([px.ravel(), py.ravel()], 1)).reshape(px.shape) > step
+            hidden = ~np.all(free, axis=1)
+            if np.any(hidden):
+                out[i] = min(cap, float(arc[int(np.argmax(hidden))]))
+        self.get_logger().info(
+            f"Sight distance along the raceline: min {out.min():.1f} m, median {np.median(out):.1f} m "
+            f"(speed limit a={self.sight_decel} m/s^2, reaction {self.sight_react_t} s)")
+        return out
 
     def understeer_coeff(self, a):
         """
@@ -1758,6 +1807,11 @@ class MPCNode(Node):
         dp("speed_brake_gain_ratio_max", 0.0)
         # DP 회피 경로의 커브 안쪽 벽 여유에서 Pure Pursuit 가 파고드는 양 ld^2*kappa/8 을 뺀다
         dp("plan_tracker_cut_margin", False)
+        # 시야 거리 속도 제한: 정적 맵에서 레이스라인 앞쪽이 보이는 거리 S 안에서 멈출 수 있는 속도로
+        # v*t_r + v^2/(2a) <= S  (a = speed_sight_decel, 0 = 끔). 코너에 가려진 장애물 대비.
+        dp("speed_sight_decel", 0.0)
+        dp("speed_sight_react_time", 0.15)
+        dp("sight_max_range", 15.0)
         dp("veh_lf", 0.15875)
         dp("veh_cg_height", 0.074)
         dp("veh_mu", 1.0489)
