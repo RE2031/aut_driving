@@ -40,10 +40,10 @@ class Spawner:
 
     def place(self):
         p = self.p
-        if getattr(self, 'fixed', None) is not None:      # --cand-window: one fixed cube, every lap
-            c = self.fixed
-            RaceCar.static_obstacles = [(c.x, c.y, c.theta, p['obstacle_size'], p['obstacle_size'])]
-            return c.id, [c]
+        if getattr(self, 'fixed', None) is not None:      # --cand-window / --cands: fixed cubes, every lap
+            fx = self.fixed if isinstance(self.fixed, list) else [self.fixed]
+            RaceCar.static_obstacles = [(c.x, c.y, c.theta, p['obstacle_size'], p['obstacle_size']) for c in fx]
+            return ','.join(c.id for c in fx), fx
         recipe, spread, slots = self.rng.choice(self.recipes)
         chosen, _ = draw(self.cands, self.nobs, self.rng, self.track, wall_margin=p['wall_margin'],
                          size=p['obstacle_size'], min_obstacle_gap=p['min_obstacle_gap'],
@@ -187,6 +187,7 @@ def main():
     ap.add_argument('--cand-window', type=float, nargs=2, default=None, metavar=('S0', 'S1'),
                     help='race manager 후보 중 s 가 이 구간인 것을 하나씩 고정 배치해 각각 실행')
     ap.add_argument('--min-severity', type=float, default=0.0, help='--cand-window: 레이스라인을 이만큼 이상 막는 후보만')
+    ap.add_argument('--cands', default='', help='이 후보 id 들(쉼표)을 고정 배치 (race manager 로그의 배치 재현)')
     ap.add_argument('--part', default='0/1', help='--cand-window: 후보를 N 등분한 k 번째만 (병렬 실행용, k/N)')
     a = ap.parse_args()
     rclpy.init(args=['--ros-args', '-r', '__node:=tspc_node', '--params-file', a.params,
@@ -195,6 +196,14 @@ def main():
     mod = h.load_node_module(a.node_py)
     track = h.Track(f'{h.MAP_DIR}/global_waypoints.json')
     rm = yaml.safe_load(open(h.RM_PARAMS))
+    if a.cands:
+        base = Spawner(track, 0, rm, 1)
+        ids = a.cands.split(',')
+        base.fixed = [next(c for c in base.cands if c.id == i) for i in ids]
+        r = run(mod, base, a.laps, a.tmax, a.verbose, a.obs_delay, a.cmd_delay, a.live)
+        print(f"cands={a.cands} {r['result']} laps={r['laps']} stop_time={r['stop']} stops(t,dur,s)={r['stops']}", flush=True)
+        rclpy.shutdown()
+        return
     if a.cand_window:
         base = Spawner(track, 0, rm, 1)
         s0, s1 = a.cand_window
