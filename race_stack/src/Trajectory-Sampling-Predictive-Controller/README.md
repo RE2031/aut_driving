@@ -117,7 +117,7 @@ Each pose message runs this pipeline:
 
 | | `tspc_params.yaml` (default) | `tspc_params_fast.yaml` (experimental) |
 | --- | --- | --- |
-| Speed | `speed_scale 0.25` (max ~2.6 m/s) | full raceline speed, lateral accel ≤ 8 m/s² |
+| Speed | `speed_scale 0.25` (max ~2.6 m/s) | full raceline profile, lateral accel ≤ 5 m/s² |
 | Steering | Pure Pursuit | Stanley + delay compensation (0.04 s); Pure Pursuit while avoiding |
 | Avoidance speed | 1.5 m/s | 1.5 m/s, approached with a 5 m/s² slow-down curve |
 | Recovery mode | off | on |
@@ -129,8 +129,8 @@ Every parameter is documented in Korean comments inside the YAML files. `tspc_pa
 These results come from the offline harness (`tools/`) on `berlin` with the race_manager obstacle spawner, using ground-truth pose:
 
 - **Default config:** 40/40 seeds (4 random obstacles, one lap each) completed without collision. Lap ≈ 30–36 s.
-- **Fast config, no obstacles:** flying lap ≈ 9.0 s. This includes an emulated 40 ms sensor/actuation delay and asynchronous scan/pose.
-- **Fast config, 2 obstacles, 10 laps per seed:** best flying lap ≈ 11.8–11.9 s. 1 of 4 seeds still had a collision, so treat this config as experimental.
+- **Original fast config, no obstacles:** flying lap ≈ 9.0 s. This includes an emulated 40 ms sensor/actuation delay and asynchronous scan/pose.
+- **Original fast config, 2 obstacles, 10 laps per seed:** best flying lap ≈ 11.8–11.9 s. 1 of 4 seeds still had a collision, so treat this config as experimental.
 
 ### Berlin high-speed avoidance regression
 
@@ -148,6 +148,16 @@ did not resolve this case.
 To reproduce, add these arguments to the `race_eval.py` command below:
 `--seeds 1 --nobs 2 --laps 5 --obs-delay 2 --cmd-delay 1 --live --tmax 90`.
 Use `--set avoid_tracker_max_speed:=3.0` to reproduce the switch-limit trial.
+
+### Berlin corner-speed validation
+
+A 5.0 m/s² lateral-acceleration cap lowers the raceline speed where curvature
+is high. The braking pass applies that restriction before the corner. With
+the same two-obstacle course and delays, seeds 0–3 all finished 5/5 laps
+without collision. Their best flying laps were 13.70, 13.56, 13.50 and 13.36 s.
+The original 8.0 m/s² profile finished 5/5 laps in three of four seeds.
+
+These measurements use the offline F110Gym harness with ground-truth poses.
 
 ### Known limitations
 
