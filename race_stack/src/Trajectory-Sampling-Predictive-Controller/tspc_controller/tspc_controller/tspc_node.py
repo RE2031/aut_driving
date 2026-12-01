@@ -646,6 +646,17 @@ class MPCNode(Node):
             v_target = min(v_target, max(self.current_speed - self.dec_max * 0.1, 0.0))
         if self.mode != STOP:
             v_target = float(np.clip(v_target, self.settings.min_speed, self.settings.max_speed))
+        # diagnostics only (offline tools read it): which limit set the speed target this cycle
+        lim = {'race': v_race, 'path': v_lim}
+        if self.mode == AVOID:
+            lim['approach'] = v_av
+            if self.plan_min_clear < self.clear or self.plan_relaxed:
+                lim['tight'] = self.tight_speed
+        if self.recovering:
+            lim['recover'] = self.recover_speed
+        if self.plan_infeasible:
+            lim['infeasible'] = max(self.current_speed - self.dec_max * 0.1, 0.0)
+        self.speed_why = min(lim, key=lim.get) if self.mode != STOP else 'stop'
 
         # ---------- 후보 경로 안전 점검 ----------
         steer_cmd, global_paths, best_idx, path_clear = self.run_candidate_mpc(state, path, v_target)
