@@ -9,6 +9,7 @@ import os
 import yaml
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from nav_msgs.msg import Odometry
 from ackermann_msgs.msg import AckermannDriveStamped
 from geometry_msgs.msg import Point, PoseStamped
@@ -134,8 +135,11 @@ class MPCNode(Node):
         drive_topic = "/drive"
 
         # Subscribers (속도는 같은 메시지에서 읽는다)
+        # 시뮬레이터: RELIABLE + 대기열 1 이면 메시지가 몰려 약 170 ms 전 위치로 제어하는 경우가 있어 BEST_EFFORT 로 받는다.
+        # 실차(PoseStamped)는 아직 확인하지 않아 기존 설정(RELIABLE, 1)을 유지한다.
+        pose_qos = 1 if self.use_real else QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.pose_sub = self.create_subscription(
-            PoseStamped if self.use_real else Odometry, pose_topic, self.pose_update, 1)
+            PoseStamped if self.use_real else Odometry, pose_topic, self.pose_update, pose_qos)
         self.lidar_sub = self.create_subscription(LaserScan, "/scan", self.lidar_callback, 10)
 
         # Publishers for drive commands and visualization markers
