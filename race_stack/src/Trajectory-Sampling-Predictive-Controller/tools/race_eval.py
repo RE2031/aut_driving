@@ -40,6 +40,10 @@ class Spawner:
 
     def place(self):
         p = self.p
+        if getattr(self, 'fixed', None) is not None:      # --cand-window: one fixed cube, every lap
+            c = self.fixed
+            RaceCar.static_obstacles = [(c.x, c.y, c.theta, p['obstacle_size'], p['obstacle_size'])]
+            return c.id, [c]
         recipe, spread, slots = self.rng.choice(self.recipes)
         chosen, _ = draw(self.cands, self.nobs, self.rng, self.track, wall_margin=p['wall_margin'],
                          size=p['obstacle_size'], min_obstacle_gap=p['min_obstacle_gap'],
@@ -180,6 +184,10 @@ def main():
     ap.add_argument('--obs-delay', type=int, default=0, help='관측 지연 (10 ms 스텝)')
     ap.add_argument('--cmd-delay', type=int, default=0, help='명령 지연 (20 ms 제어 주기)')
     ap.add_argument('--live', action='store_true', help='scan 100 Hz + 타임스탬프 (실제 스택과 같은 비동기 조건)')
+    ap.add_argument('--cand-window', type=float, nargs=2, default=None, metavar=('S0', 'S1'),
+                    help='race manager 후보 중 s 가 이 구간인 것을 하나씩 고정 배치해 각각 실행')
+    ap.add_argument('--min-severity', type=float, default=0.0, help='--cand-window: 레이스라인을 이만큼 이상 막는 후보만')
+    ap.add_argument('--part', default='0/1', help='--cand-window: 후보를 N 등분한 k 번째만 (병렬 실행용, k/N)')
     a = ap.parse_args()
     rclpy.init(args=['--ros-args', '-r', '__node:=tspc_node', '--params-file', a.params,
                      '-p', f'map_dir:={h.MAP_DIR}', '-p', 'map_name:=berlin']
@@ -187,6 +195,18 @@ def main():
     mod = h.load_node_module(a.node_py)
     track = h.Track(f'{h.MAP_DIR}/global_waypoints.json')
     rm = yaml.safe_load(open(h.RM_PARAMS))
+    if a.cand_window:
+        base = Spawner(track, 0, rm, 1)
+        s0, s1 = a.cand_window
+        pool = [c for c in base.cands if s0 <= c.s <= s1 and c.severity >= a.min_severity]
+        k, n = (int(x) for x in a.part.split('/'))
+        for c in pool[k::n]:
+            base.fixed = c
+            r = run(mod, base, a.laps, a.tmax, a.verbose, a.obs_delay, a.cmd_delay, a.live)
+            print(f"cand={c.id} s={c.s:.1f} d={c.d:+.2f} theta={math.degrees(c.theta):.0f} sev={c.severity:.2f} "
+                  f"side={c.side} {r['result']} laps={r['laps']} stop_time={r['stop']}", flush=True)
+        rclpy.shutdown()
+        return
     if a.no_obs:
         seeds = [None]
     else:
