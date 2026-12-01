@@ -324,6 +324,7 @@ class MPCNode(Node):
         self.lattice_compare_dp = bool(gp("lattice_compare_dp"))
 
         self.plan_ds = float(gp("plan_ds"))
+        self.tracker_cut_margin = bool(gp("plan_tracker_cut_margin"))
         self.max_slope = float(gp("plan_max_lateral_slope"))
         # 공칭 조건으로 경로가 없을 때 재시도: 최소 여유 x relax_factor, 최대 기울기 x relax_slope
         self.relax_factor = float(gp("plan_relax_clearance_factor"))
@@ -1067,6 +1068,18 @@ class MPCNode(Node):
         dr = np.interp(st, s_win, win['dr'])
         room_l = dl[:, None] - vh - dg[None, :]               # 차 왼쪽 가장자리 ~ 왼쪽 경계
         room_r = dr[:, None] - vh + dg[None, :]
+        kp = cut = None
+        if self.tracker_cut_margin and self.avoid_tracker == "pp":
+            # Pure Pursuit steers at a point ld ahead, so on a curve it cuts to the INSIDE by about
+            # ld^2 * kappa / 8 (chord sagitta). Take that off the room on the inner side, so a gap
+            # that is only wide enough for a perfectly tracked path is not chosen on a tight bend.
+            ld = float(np.clip(self.avoid_lookahead + self.avoid_lookahead_gain * max(self.current_speed, 0.0),
+                               self.lookahead_min, self.lookahead_max))
+            kr = np.interp(st, s_win, win['kappa'])[:, None]                 # raceline curvature, left +
+            kp = kr / np.maximum(1.0 - kr * dg[None, :], 0.2)               # curvature of the offset path
+            cut = ld * ld * np.abs(kp) / 8.0
+            room_l = room_l - np.where(kp > 0.0, cut, 0.0)
+            room_r = room_r - np.where(kp < 0.0, cut, 0.0)
         room = np.minimum(room_l, room_r)
         if self.wall_dist is not None:
             # 맵의 실제 벽까지 거리로도 제한 (d_left/d_right 가 실제 벽과 어긋난 구간 대비)
@@ -1085,8 +1098,9 @@ class MPCNode(Node):
         node_cost = self.w_off * dg[None, :] ** 2 + self.w_clear * np.maximum(edge_soft - room, 0.0) ** 2
 
         # --- 장애물 (station 별 횡방향 여유) ---
-        def make_clear_map(s_half, depth):
-            """station 별, 횡오프셋 별 '차체 가장자리 ~ 가장 가까운 장애물 점' 거리."""
+        def make_clear_map(s_half, depth, use_cut=False):
+            """station 별, 횡오프셋 별 '차체 가장자리 ~ 가장 가까운 장애물 점' 거리.
+            use_cut: 커브 안쪽에 있는 장애물 점은 추종기가 파고드는 만큼(cut) 더 가깝게 본다."""
             cm = np.full((N, D), np.inf)
             if obs['s'].size:
                 # 장애물 점은 보이는 면뿐이므로 진행 방향 뒤쪽으로 depth 만큼 이어져 있다고 본다
@@ -1094,13 +1108,18 @@ class MPCNode(Node):
                 hi = obs['s'] + s_half + depth
                 occ = (st[:, None] >= lo[None, :]) & (st[:, None] <= hi[None, :])   # (N, M)
                 gap = np.abs(dg[:, None] - obs['d'][None, :]) - vh                    # (D, M)
+                left_of = obs['d'][None, :] > dg[:, None]                             # (D, M)
                 for k in range(N):
                     m = occ[k]
                     if np.any(m):
-                        cm[k] = np.min(gap[:, m], axis=1)
+                        g = gap[:, m]
+                        if use_cut and cut is not None:
+                            inner = np.where(kp[k][:, None] > 0.0, left_of[:, m], ~left_of[:, m])
+                            g = g - np.where(inner, cut[k][:, None], 0.0)
+                        cm[k] = np.min(g, axis=1)
             return cm
 
-        clear_map = make_clear_map(0.5 * self.settings.veh_length + self.s_margin, self.obs_depth)
+        clear_map = make_clear_map(0.5 * self.settings.veh_length + self.s_margin, self.obs_depth, use_cut=True)
         if obs['s'].size:
             node_cost = node_cost + self.w_clear * np.maximum(clear_soft - clear_map, 0.0) ** 2
 
@@ -1737,6 +1756,8 @@ class MPCNode(Node):
         dp("speed_ax_max", 7.0)
         dp("speed_dec_max", 8.0)
         dp("speed_brake_gain_ratio_max", 0.0)
+        # DP 회피 경로의 커브 안쪽 벽 여유에서 Pure Pursuit 가 파고드는 양 ld^2*kappa/8 을 뺀다
+        dp("plan_tracker_cut_margin", False)
         dp("veh_lf", 0.15875)
         dp("veh_cg_height", 0.074)
         dp("veh_mu", 1.0489)
