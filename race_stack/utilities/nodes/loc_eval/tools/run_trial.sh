@@ -16,8 +16,12 @@
 #                          with the same ekf_sim.yaml reads /noisy/odom and /noisy/imu instead.
 #   INIT=1|0               0 = do not publish /initialpose (the PF must find itself: auto_init)
 #   EVAL=1|0               0 = no loc_eval / rtf monitor (only race stack + race manager, like a manual run)
+#   SUDDEN=0|1             1 = no race manager: sudden_obstacle.py drops one obstacle 5-7 m ahead every
+#                          time the car crosses the line (the re-draw worst case), on every lap.
+#                          Results in OUT_DIR/sudden.json. SUDDEN_ARGS passes extra options to it.
 OUT=$1; SRC=$2; DUR=$3; NOBS=$4; SEED=$5
 ORDER=${ORDER:-tspc_first}; RVIZ=${RVIZ:-1}; BAG=${BAG:-0}; EVAL=${EVAL:-1}; NOISE=${NOISE:-}; INIT=${INIT:-1}
+SUDDEN=${SUDDEN:-0}; SUDDEN_ARGS=${SUDDEN_ARGS:-}
 TSPC_PARAMS=${TSPC_PARAMS:-tspc_params_fast.yaml}; MAP=${MAP:-berlin}
 TOOLS=$(cd "$(dirname "$0")" && pwd)
 REPO=$HOME/forza_ws
@@ -28,12 +32,13 @@ set -u   # after the ROS setup scripts, which use unset variables
 
 # leftovers from an aborted run would double every node
 pkill -9 -f "ros-args" 2>/dev/null; pkill -9 -f rviz2 2>/dev/null; pkill -9 -f rtf_mon.py 2>/dev/null
+pkill -9 -f sudden_obstacle.py 2>/dev/null
 sleep 1
 
 # which code was this? (the comparison is meaningless without it)
 cat > meta.json <<META
 {"pose_source": "$SRC", "duration_s": $DUR, "num_obstacles": $NOBS, "seed": $SEED,
- "order": "$ORDER", "rviz": $RVIZ, "eval": $EVAL, "noise": "$NOISE", "init": $INIT, "tspc_params": "$TSPC_PARAMS", "map": "$MAP",
+ "order": "$ORDER", "rviz": $RVIZ, "eval": $EVAL, "noise": "$NOISE", "init": $INIT, "sudden": $SUDDEN, "tspc_params": "$TSPC_PARAMS", "map": "$MAP",
  "commit": "$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null)",
  "dirty": "$(git -C "$REPO" status --porcelain 2>/dev/null | grep -v '^??' | wc -l)",
  "started": "$(date -Iseconds)"}
@@ -75,6 +80,11 @@ fi
 sleep 2
 
 start_rm() {
+  if [ "$SUDDEN" = "1" ]; then
+    python3 "$TOOLS/sudden_obstacle.py" --map $MAP --seed $SEED --out "$OUT/sudden.json" $SUDDEN_ARGS > rm.log 2>&1 &
+    PIDS+=($!)
+    return
+  fi
   ros2 launch race_manager race_manager_launch.xml map_name:=$MAP seed:=$SEED \
     num_obstacles:=$NOBS plot:=false log_dir:="$OUT" > rm.log 2>&1 &
   PIDS+=($!)
@@ -95,4 +105,5 @@ for ((i=${#PIDS[@]}-1; i>=0; i--)); do kill -INT "${PIDS[i]}" 2>/dev/null; done
 sleep 6
 pkill -INT -f "ros-args" 2>/dev/null; sleep 2
 pkill -9 -f "ros-args" 2>/dev/null; pkill -9 -f rviz2 2>/dev/null; pkill -9 -f rtf_mon.py 2>/dev/null
+pkill -9 -f sudden_obstacle.py 2>/dev/null
 echo "done: $OUT"
