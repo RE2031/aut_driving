@@ -132,6 +132,23 @@ These results come from the offline harness (`tools/`) on `berlin` with the race
 - **Fast config, no obstacles:** flying lap ≈ 9.0 s. This includes an emulated 40 ms sensor/actuation delay and asynchronous scan/pose.
 - **Fast config, 2 obstacles, 10 laps per seed:** best flying lap ≈ 11.8–11.9 s. 1 of 4 seeds still had a collision, so treat this config as experimental.
 
+### Berlin high-speed avoidance regression
+
+The fast profile completed five laps in three of four seeds (0–3) with two
+obstacles per lap, ground-truth pose, 20 ms observation delay, 20 ms command
+delay and asynchronous scans. Seed 1 hit a wall early in lap 4, at track
+position s ≈ 3.7 m. A repeat recorded entry into AVOID at about 8.9 m/s.
+
+The fast profile selects Pure Pursuit in AVOID and inherits the node's
+100 m/s switch limit. An explicit 3.0 m/s limit kept Stanley active at high
+speed but reproduced a wall collision in the same lap at s ≈ 2.4 m. The
+simulator measured 6.56 m/s just before that collision. The switch limit alone
+did not resolve this case.
+
+To reproduce, add these arguments to the `race_eval.py` command below:
+`--seeds 1 --nobs 2 --laps 5 --obs-delay 2 --cmd-delay 1 --live --tmax 90`.
+Use `--set avoid_tracker_max_speed:=3.0` to reproduce the switch-limit trial.
+
 ### Known limitations
 
 - With the default config (`recovery_enable: false`), a chicane of two obstacles about 1 m apart that forces opposite sides can leave the car stopped (`STOP`).
