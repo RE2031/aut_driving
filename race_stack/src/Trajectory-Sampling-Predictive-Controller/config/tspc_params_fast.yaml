@@ -165,7 +165,10 @@ tspc_node:
     speed_ay_max: 8.0
     safety_mode: "path"
     avoid_speed: 1.5
-    avoid_tight_speed: 1.0
+    # 좁은 통로(계획 여유 < avoid_clearance) 속도. 1.0 -> 2.0 (2026-12-01, 개발 노트 avoid_speed):
+    # 장애물 근처 시간 손실의 50-62% 가 이 감속이었다. 실제 A/B 완주 쌍마다 +1 랩, 베스트 0.6-1.9 s 단축,
+    # 장애물 곁 차체-장애물 거리(중앙값)는 그대로. 오프라인 무작위 30회 충돌 0 (1.0 과 같음).
+    avoid_tight_speed: 2.0
     obstacle_detect_distance: 8.0
     clearance_speed_gain: 0.0
     plan_consistency_decay: 100.0
