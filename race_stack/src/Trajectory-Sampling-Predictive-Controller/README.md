@@ -117,7 +117,7 @@ Each pose message runs this pipeline:
 
 | | `tspc_params.yaml` (default) | `tspc_params_fast.yaml` (experimental) |
 | --- | --- | --- |
-| Speed | `speed_scale 0.25` (max ~2.6 m/s) | full raceline profile, lateral accel ≤ 5 m/s² |
+| Speed | `speed_scale 0.25` (max ~2.6 m/s) | raceline profile capped at 6.0 m/s, lateral accel ≤ 8 m/s² |
 | Steering | Pure Pursuit | Stanley + delay compensation (0.04 s); Pure Pursuit while avoiding |
 | Avoidance speed | 1.5 m/s | 1.5 m/s, approached with a 5 m/s² slow-down curve |
 | Recovery mode | off | on |
@@ -149,15 +149,22 @@ To reproduce, add these arguments to the `race_eval.py` command below:
 `--seeds 1 --nobs 2 --laps 5 --obs-delay 2 --cmd-delay 1 --live --tmax 90`.
 Use `--set avoid_tracker_max_speed:=3.0` to reproduce the switch-limit trial.
 
-### Berlin corner-speed validation
+### Berlin approach-speed validation
 
-A 5.0 m/s² lateral-acceleration cap lowers the raceline speed where curvature
-is high. The braking pass applies that restriction before the corner. With
-the same two-obstacle course and delays, seeds 0–3 all finished 5/5 laps
-without collision. Their best flying laps were 13.70, 13.56, 13.50 and 13.36 s.
-The original 8.0 m/s² profile finished 5/5 laps in three of four seeds.
+Both tested alternatives finished all five laps in all four seeds under the
+conditions above. The 6.0 m/s speed cap produced a lower best flying lap in
+each seed than the 5.0 m/s² lateral-acceleration cap, so the fast profile uses
+the 6.0 m/s speed cap and the original 8.0 m/s² lateral-acceleration cap.
 
-These measurements use the offline F110Gym harness with ground-truth poses.
+| Seed | Original profile | 5.0 m/s² lateral cap | 6.0 m/s speed cap |
+| --- | --- | --- | --- |
+| 0 | 5/5, 12.36 s | 5/5, 13.70 s | 5/5, 12.84 s |
+| 1 | 3/5, 11.74 s (wall collision) | 5/5, 13.56 s | 5/5, 12.50 s |
+| 2 | 5/5, 11.82 s | 5/5, 13.50 s | 5/5, 12.56 s |
+| 3 | 5/5, 11.96 s | 5/5, 13.36 s | 5/5, 12.48 s |
+
+Times are best flying laps, including laps completed before a collision.
+The measurements use the offline F110Gym harness with ground-truth poses.
 
 ### Known limitations
 

@@ -124,20 +124,20 @@ tspc_node:
 
     # ===== 고속(랩타임) 실험 설정: 아래 값이 위 값을 덮어씁니다 =====
     # 구성: 장애물 없을 때 고속 추종(Stanley + 지연 보상) / 장애물 구간은 검증된 저속 회피(DP + Pure Pursuit)
-    # 기준 고속 설정의 초기 오프라인 평가 (횡가속도 상한 8.0 m/s²):
+    # 기준 고속 설정의 초기 오프라인 평가 (최고속도 상한 12.0 m/s):
     #   장애물 없음 플라잉 랩 8.96 s, 장애물 2개(seed 2026) 8랩 무충돌 최고 12.5 s,
     #   장애물 5개 시드 8개 x 3랩 무충돌 최고 16.6 s.
     #   avoid_speed 2.5 로 올리면 장애물 5개 13.6 s 지만 충돌 1/8 (충돌 우선이라 1.5 로 둠)
     speed_scale: 1.0
-    max_speed: 12.0
+    # Berlin 회피 진입 속도를 제한한 검증 설정.
+    max_speed: 6.0
     tracker: "stanley"
     stanley_k: 3.0
     steer_filter_alpha: 1.0
     speed_lookahead_time: 0.2
     # 실제 스택 지연(odom 14ms + 처리 6ms + 적용 ~10ms)을 보상: 이 시간만큼 앞의 자세로 조향 계산
     steer_lookahead_time: 0.04
-    # Berlin 회피 진입 전에 감속 강도를 높이는 검증 설정.
-    speed_ay_max: 5.0
+    speed_ay_max: 8.0
     safety_mode: "path"
     avoid_speed: 1.5
     avoid_tight_speed: 1.0
