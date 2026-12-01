@@ -114,6 +114,19 @@ tspc_node:
     # 회피 후 레이스라인 복귀 완료로 보는 횡방향 오차 [m]
     rejoin_done_tolerance: 0.10
 
+    # ===== 제어 주기 =====
+    # 고정 주기 제어 [Hz]. pose 콜백은 최신 메시지만 저장하고 제어는 타이머에서 돈다.
+    # PF 모드처럼 pose 가 몰려 들어오면 콜백 방식(0)에서는 제어 주기가 ~14 Hz 로 떨어진다.
+    control_rate: 50.0
+
+    # ===== 저속 복구 모드 =====
+    # 공칭/완화 조건 모두 경로가 없을 때(예: 1 m 간격으로 반대쪽 통과를 강제하는 시케인)
+    # 크게 완화한 조건 + 짧은 점유(±recovery_footprint_half)로 다시 풀고 recovery_speed 로 빠져나간다.
+    # 끄면 그런 배치에서 STOP 상태로 멈출 수 있다 (GT/PF 모두).
+    recovery_enable: true
+    recovery_speed: 1.0
+    recovery_footprint_half: 0.12
+
     # ===== 후보 궤적 안전층 =====
     # Pure Pursuit 조향을 먼저 점검하고, 충돌하면 fan 후보 중 안전한 것을 사용합니다.
     # 후보 예측 단계 수 / 시간 간격 (예측 시간 = horizon * dt)

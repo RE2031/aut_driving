@@ -125,6 +125,8 @@ class MPCNode(Node):
         self.prev_speed_cmd = 0.0
         self.pose_hist = collections.deque(maxlen=60)   # (stamp, x, y, yaw): scan 시각의 자세를 찾는 데 사용
         self.recovering = False                          # 저속 복구 모드 (공칭 경로가 없을 때)
+        self.blocked_since = None                        # 정지 상태에서 모든 후보가 막히기 시작한 시각
+        self.reverse_until = 0.0                         # 후진 탈출 종료 시각
         self.fan_checks = 0                # 안전층 점검 횟수 / PP 조향을 다른 후보로 바꾼 횟수 (진단용)
         self.fan_overrides = 0
 
@@ -134,9 +136,19 @@ class MPCNode(Node):
         drive_topic = "/drive"
 
         # Subscribers (속도는 같은 메시지에서 읽는다)
+        # control_rate > 0: pose 콜백은 최신 메시지만 저장하고, 제어는 고정 주기 타이머에서 돈다.
+        # (PF 모드처럼 pose 가 몰려 들어오면 큐 1 구독에서 대부분 덮어써져 제어 주기가 1/3 로 떨어진다)
+        self.control_rate = float(self.get_parameter("control_rate").value)
+        self.latest_pose = None
+        self.latest_pose_seq = 0
+        self.used_pose_seq = 0
+        pose_cb = self.store_pose if self.control_rate > 0.0 else self.pose_update
         self.pose_sub = self.create_subscription(
-            PoseStamped if self.use_real else Odometry, pose_topic, self.pose_update, 1)
-        self.lidar_sub = self.create_subscription(LaserScan, "/scan", self.lidar_callback, 10)
+            PoseStamped if self.use_real else Odometry, pose_topic, pose_cb, 5 if self.control_rate > 0.0 else 1)
+        # 노드는 pose 처리 시점의 최신 scan 하나만 쓴다. 큐가 길면 CPU 가 바쁠 때 밀린 scan 을 처리하느라
+        # pose 콜백이 굶어(큐 1이라 버려짐) 제어 주기가 크게 떨어진다 (실측: 48 Hz -> 14 Hz).
+        self.lidar_sub = self.create_subscription(
+            LaserScan, "/scan", self.lidar_callback, int(self.get_parameter("scan_queue_depth").value))
 
         # Publishers for drive commands and visualization markers
         self.drive_pub = self.create_publisher(AckermannDriveStamped, drive_topic, 1)
@@ -206,6 +218,9 @@ class MPCNode(Node):
         self.get_logger().info("Raceline-follow / DP obstacle-avoidance node initialized.")
         self.get_logger().info(
             f"Listening to state on {pose_topic}, LiDAR on /scan; publishing commands on {drive_topic}")
+        if self.control_rate > 0.0:
+            self.control_timer = self.create_timer(1.0 / self.control_rate, self.control_tick)
+            self.get_logger().info(f"Control loop on a {self.control_rate:.0f} Hz timer")
 
     # -----------------------------------------------------------
     # Parameters cache / raceline geometry
@@ -229,6 +244,11 @@ class MPCNode(Node):
         self.understeer_gain = float(gp("understeer_gain"))
         self.kappa_preview_t = float(gp("kappa_preview_time"))
         self.steer_lookahead_t = float(gp("steer_lookahead_time"))
+        # pose 지연 보상 [s]: Stanley 예측 시간에 더한다 (PF 모드 odom pose 는 GT 보다 ~45 ms 늦음)
+        self.pose_latency_t = float(gp("pose_latency_time"))
+        # 예측에 쓰는 요레이트: command = v*tan(steer)/L, measured = odom twist.angular.z (IMU, 지연 거의 없음)
+        self.yaw_rate_measured = str(gp("stanley_yaw_rate_source")).lower() == "measured"
+        self.current_yaw_rate = None
         self.speed_lookahead_t = float(gp("speed_lookahead_time"))
         self.avoid_lookahead = float(gp("avoid_lookahead_distance"))
         self.avoid_lookahead_gain = float(gp("avoid_lookahead_speed_gain"))
@@ -243,6 +263,13 @@ class MPCNode(Node):
         self.lidar_x_offset = float(gp("lidar_x_offset"))
         self.scan_range_limit = self.detect_distance + 1.0
         self.wall_margin = float(gp("track_wall_margin"))
+        self.strict_projection = bool(gp("obstacle_strict_projection"))
+        self.log_timing = bool(gp("log_timing"))
+        vr = float(gp("viz_rate"))
+        self.viz_period = 1.0 / vr if vr > 0.0 else 0.0
+        self.last_viz = 0.0
+        self._timing = {'n': 0, 'sum': 0.0, 'max': 0.0, 't0': time.monotonic(), 'scans': 0}
+        self.wall_margin_range_gain = float(gp("wall_margin_range_gain"))
         self.mem_time = float(gp("obstacle_memory_time"))
         self.use_map_filter = bool(gp("use_map_wall_filter"))
         self.map_wall_margin = float(gp("map_wall_margin"))
@@ -286,11 +313,20 @@ class MPCNode(Node):
         self.clear_speed_gain_hard = self.clear_speed_gain if hg < 0.0 else hg
         self.stop_after = max(int(gp("plan_stop_after_infeasible")), 1)
         self.recover_enable = bool(gp("recovery_enable"))
+        self.stuck_reverse_speed = float(gp("stuck_reverse_speed"))
+        self.stuck_time = float(gp("stuck_time"))
+        self.reverse_duration = float(gp("stuck_reverse_duration"))
+        self.offline_speed = float(gp("offline_speed_limit"))
+        self.offline_dist = float(gp("offline_distance"))
+        self.offline_heading = math.radians(float(gp("offline_heading_deg")))
         self.recover_speed = float(gp("recovery_speed"))
         self.recover_slope = float(gp("recovery_max_lateral_slope"))
         self.recover_clear_factor = float(gp("recovery_clearance_factor"))
         self.recover_footprint = float(gp("recovery_footprint_half"))
         self.scan_pose_sync = bool(gp("scan_pose_sync"))
+        # scan 이 최신 pose 보다 늦을 때의 외삽: twist = odom 속도/요레이트, diff = 직전 pose 두 개의 차분
+        # (PF pose 는 떨려서 차분 외삽이 LiDAR 점을 흩뜨리고 유령 장애물을 만든다)
+        self.scan_pose_extrapolation = str(gp("scan_pose_extrapolation")).lower()
 
         self.ay_max = float(gp("speed_ay_max"))
         self.ax_max = float(gp("speed_ax_max"))
@@ -358,16 +394,31 @@ class MPCNode(Node):
     # -----------------------------------------------------------
     # Callbacks
     # -----------------------------------------------------------
+    def store_pose(self, pose_msg):
+        """pose 메시지는 저장만 한다 (제어는 control_tick)."""
+        self.latest_pose = pose_msg
+        self.latest_pose_seq += 1
+
+    def control_tick(self):
+        """고정 주기 제어: 새 pose 가 들어왔을 때만 계산한다."""
+        if self.latest_pose is None or self.latest_pose_seq == self.used_pose_seq:
+            return
+        self.used_pose_seq = self.latest_pose_seq
+        self.pose_update(self.latest_pose)
+
     def lidar_callback(self, scan_msg):
         """ Store the latest LaserScan. """
         self.last_scan = scan_msg
         self.scan_generation += 1
+        if self.log_timing:
+            self._timing['scans'] += 1
 
     def odometry_update(self, msg):
         """(호환용) 속도 갱신. pose_update 에서도 같은 메시지로 갱신한다."""
         if not self.use_real:
             lin = msg.twist.twist.linear
             self.current_speed = math.hypot(lin.x, lin.y)
+            self.current_yaw_rate = float(msg.twist.twist.angular.z)
 
     def estimate_speed_from_pose(self, x, y):
         """실차 PoseStamped 에는 속도가 없으므로 위치 차분 + 저역통과로 추정한다."""
@@ -382,6 +433,24 @@ class MPCNode(Node):
         self.last_pose_for_speed = (now, x, y)
 
     def pose_update(self, pose_msg):
+        if not self.log_timing:
+            return self._pose_update(pose_msg)
+        t0 = time.perf_counter()
+        self._pose_update(pose_msg)
+        dt = time.perf_counter() - t0
+        st = self._timing
+        st['n'] += 1
+        st['sum'] += dt
+        st['max'] = max(st['max'], dt)
+        now = time.monotonic()
+        if now - st['t0'] >= 2.0:
+            span = now - st['t0']
+            self.get_logger().info(
+                f"[timing] pose_update {st['n'] / span:.1f} Hz, mean {st['sum'] / max(st['n'], 1) * 1000:.1f} ms, "
+                f"max {st['max'] * 1000:.1f} ms | scan cb {st['scans'] / span:.1f} Hz")
+            self._timing = {'n': 0, 'sum': 0.0, 'max': 0.0, 't0': now, 'scans': 0}
+
+    def _pose_update(self, pose_msg):
         """
         Pose 메시지마다:
         1) 레이스라인 윈도우 / 2) 장애물 메모리 갱신 / 3) DP 경로 계획
@@ -414,7 +483,11 @@ class MPCNode(Node):
 
         off, planned = self.plan_offsets(win, obs)
         path = self.build_active_path(win, off)
-        self.show_reference_traj(np.vstack((path['x'], path['y'])))
+        viz_now = time.monotonic()
+        do_viz = self.viz_period <= 0.0 or viz_now - self.last_viz >= self.viz_period
+        if do_viz:
+            self.last_viz = viz_now
+            self.show_reference_traj(np.vstack((path['x'], path['y'])))
 
         v = max(self.current_speed, 0.0)
         if self.mode == AVOID:
@@ -458,6 +531,13 @@ class MPCNode(Node):
             v_target = 0.0
         if self.recovering and self.mode != STOP:
             v_target = min(v_target, self.recover_speed)
+        if self.offline_speed > 0.0 and self.mode != STOP:
+            # 현재 따라가는 경로(회피 경로 포함)에서 크게 벗어나 있으면(출발 위치, 회피 중 밀림 등)
+            # 붙을 때까지 속도 제한. 고속으로 복귀하면 반대편으로 넘어가 벽에 닿는다.
+            dev = abs(win['d_ego'] - float(path['off'][0])) if len(path['off']) else abs(win['d_ego'])
+            off_heading = self.mode == FOLLOW and abs(win['psi_err']) > self.offline_heading
+            if dev > self.offline_dist or off_heading:
+                v_target = min(v_target, self.offline_speed)
         if self.plan_infeasible and self.mode != STOP:
             # 경로가 잠시 없을 때: 직전 계획을 유지하며 최대 감속 (바로 정지 명령을 내리면 급제동으로 불안정)
             v_target = min(v_target, max(self.current_speed - self.dec_max * 0.1, 0.0))
@@ -485,8 +565,21 @@ class MPCNode(Node):
                 self.get_logger().error(
                     "All sampled trajectories are in collision; stopping until a clear path is available.")
             self.all_candidates_blocked = True
+            # 정지한 채 계속 막혀 있으면(장애물/벽에 바짝 붙은 데드락) 잠깐 후진해서 빠져나온다
+            if self.stuck_reverse_speed > 0.0 and abs(self.current_speed) < 0.1:
+                tnow = time.monotonic()
+                if self.blocked_since is None:
+                    self.blocked_since = tnow
+                elif tnow - self.blocked_since > self.stuck_time:
+                    self.reverse_until = tnow + self.reverse_duration
+                    self.blocked_since = None
+                    self.get_logger().warn(f"Stuck for {self.stuck_time:.1f} s: reversing {self.reverse_duration:.1f} s")
         else:
             self.all_candidates_blocked = False
+            self.blocked_since = None
+        if time.monotonic() < self.reverse_until and self.mode != STOP:
+            steer_cmd = 0.0
+            speed_cmd = -self.stuck_reverse_speed
 
         # 조향 저역통과 + 변화율 제한
         now = time.monotonic()
@@ -510,8 +603,10 @@ class MPCNode(Node):
                 f"v_cmd={speed_cmd:.2f} steer={steer_cmd:.3f} d_ego={win['d_ego']:.2f} "
                 f"obs_pts={obs['s'].size}")
 
-        self.show_predicted_paths(global_paths, best_idx)
-        self.show_obstacles(win, obs)
+        if do_viz:
+            # RViz 마커는 viz_rate 로만 발행 (매 주기 직렬화하면 실제 스택에서 제어 주기를 깎아 먹는다)
+            self.show_predicted_paths(global_paths, best_idx)
+            self.show_obstacles(win, obs)
 
     def normalize_angle(self, angle):
         """Wrap angle to [-pi, pi]."""
@@ -626,11 +721,11 @@ class MPCNode(Node):
         dist[inside] = self.wall_dist[row[inside], col[inside]]
         return dist
 
-    def near_map_wall(self, P):
-        """전역 좌표 점들이 맵 벽에서 map_wall_margin 이내(또는 맵 밖)인지."""
+    def near_map_wall(self, P, extra=0.0):
+        """전역 좌표 점들이 맵 벽에서 map_wall_margin (+extra) 이내(또는 맵 밖)인지."""
         if self.wall_dist is None:
             return np.zeros(P.shape[0], dtype=bool)
-        return self.map_wall_distance(P) < self.map_wall_margin
+        return self.map_wall_distance(P) < self.map_wall_margin + extra
 
     def update_lidar_points(self):
         """최신 스캔을 ego 좌표계 (x 전방, y 좌측) 점들로 변환한다."""
@@ -669,6 +764,11 @@ class MPCNode(Node):
         if t >= h[-1][0]:
             a, b = h[-2], h[-1]
             t = min(t, b[0] + 0.05)
+            if self.scan_pose_extrapolation == "twist" and self.current_yaw_rate is not None:
+                dt = t - b[0]
+                v, r = max(self.current_speed, 0.0), self.current_yaw_rate
+                yaw_m = b[3] + 0.5 * r * dt
+                return (b[1] + v * dt * math.cos(yaw_m), b[2] + v * dt * math.sin(yaw_m), b[3] + r * dt)
         elif t <= h[0][0]:
             return h[0][1:]
         else:
@@ -697,9 +797,25 @@ class MPCNode(Node):
         along = np.sum(rel * win['tan'][k], axis=1)
         lat = np.sum(rel * win['nrm'][k], axis=1)
         s_p = win['s_rel'][k] + along - win['along_ego']
-        in_track = ((lat < win['dl'][k] - self.wall_margin)
-                    & (lat > -win['dr'][k] + self.wall_margin))
-        in_track &= ~self.near_map_wall(P)
+        # 위치 추정의 헤딩 오차는 거리에 비례해 점을 옆으로 민다 (PF: 4 deg 면 8 m 에서 ~0.56 m).
+        # 멀리 있는 점일수록 벽 판정 여유를 늘린다.
+        extra = self.wall_margin_range_gain * np.hypot(pts[:, 0] - self.lidar_x_offset, pts[:, 1])
+        in_track = ((lat < win['dl'][k] - self.wall_margin - extra)
+                    & (lat > -win['dr'][k] + self.wall_margin + extra))
+        in_track &= ~self.near_map_wall(P, extra)
+        if self.strict_projection:
+            # 트랙이 가깝게 접힌 곳에서는 차 옆/뒤의 벽 점이 윈도우 앞쪽의 다른 구간 웨이포인트에
+            # 더 가깝게 잡혀 '앞쪽 트랙 위 장애물'로 둔갑한다. 이런 점은 버린다:
+            #  - 투영점이 웨이포인트에서 진행 방향으로 크게 벗어남 (윈도우 끝 밖)
+            #  - 트랙 전체에서 가장 가까운 웨이포인트가 윈도우 안의 것보다 확실히 더 가까움 (다른 구간 소속)
+            in_track &= np.abs(along) <= 0.3
+            if np.any(in_track):
+                idx = np.nonzero(in_track)[0]
+                Wall = self.waypoints[:, 1:3]
+                dg2 = np.min(np.sum((P[idx, None, :] - Wall[None, :, :]) ** 2, axis=2), axis=1)
+                dw2 = np.sum(rel[idx] ** 2, axis=1)
+                bad = np.sqrt(dw2) - np.sqrt(dg2) > 0.05
+                in_track[idx[bad]] = False
         return s_p, lat, in_track
 
     def update_obstacle_memory(self, win):
@@ -1131,8 +1247,11 @@ class MPCNode(Node):
         """
         v = max(self.current_speed, 0.0)
         L = self.settings.wheelbase
-        t = self.steer_lookahead_t
-        r = v * math.tan(self.prev_steer) / L
+        t = self.steer_lookahead_t + self.pose_latency_t
+        if self.yaw_rate_measured and self.current_yaw_rate is not None:
+            r = self.current_yaw_rate
+        else:
+            r = v * math.tan(self.prev_steer) / L
         yaw_p = self.current_yaw + r * t
         xm = self.current_x + v * t * math.cos(self.current_yaw + 0.5 * r * t)
         ym = self.current_y + v * t * math.sin(self.current_yaw + 0.5 * r * t)
@@ -1326,6 +1445,8 @@ class MPCNode(Node):
         dp("understeer_gain", 0.0)
         dp("kappa_preview_time", 0.0)
         dp("steer_lookahead_time", 0.0)
+        dp("pose_latency_time", 0.0)
+        dp("stanley_yaw_rate_source", "command")
         dp("speed_lookahead_time", 0.0)
         dp("avoid_lookahead_distance", 0.5)
         dp("avoid_lookahead_speed_gain", 0.15)
@@ -1359,6 +1480,12 @@ class MPCNode(Node):
         dp("obstacle_assumed_depth", 0.15)
         dp("track_half_width_default", 1.0)
         dp("track_wall_margin", 0.15)
+        dp("obstacle_strict_projection", True)
+        dp("log_timing", False)
+        dp("scan_queue_depth", 1)
+        dp("viz_rate", 10.0)
+        dp("control_rate", 0.0)
+        dp("wall_margin_range_gain", 0.0)
         dp("use_map_wall_filter", True)
         dp("map_wall_margin", 0.12)
 
@@ -1383,11 +1510,18 @@ class MPCNode(Node):
         dp("clearance_speed_gain_hard", -1.0)
         dp("plan_stop_after_infeasible", 2)
         dp("recovery_enable", False)
+        dp("stuck_reverse_speed", 0.0)
+        dp("stuck_time", 1.0)
+        dp("stuck_reverse_duration", 0.6)
+        dp("offline_speed_limit", 0.0)
+        dp("offline_distance", 0.3)
+        dp("offline_heading_deg", 20.0)
         dp("recovery_speed", 1.0)
         dp("recovery_max_lateral_slope", 1.5)
         dp("recovery_clearance_factor", 0.5)
         dp("recovery_footprint_half", 0.12)
         dp("scan_pose_sync", True)
+        dp("scan_pose_extrapolation", "twist")
 
         # 속도 / 복귀
         dp("speed_ay_max", 0.0)

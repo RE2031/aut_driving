@@ -81,8 +81,10 @@ tspc_node:
     avoid_clearance: 0.20
     avoid_min_clearance: 0.06
     # 트랙 경계 여유: 차체 가장자리 ~ 트랙 경계 (soft / hard)
-    track_boundary_margin: 0.20
-    track_boundary_min_margin: 0.05
+    # 벽 희망 여유 [m]
+    track_boundary_margin: 0.25
+    # 벽 최소 여유 [m]. 헤어핀에서 차체 모서리가 벽에 닿지 않게
+    track_boundary_min_margin: 0.12
     # 장애물 앞뒤로 차체 반 길이에 더하는 여유 [m]
     avoid_longitudinal_margin: 0.05
     # DP 진행 방향 격자 간격 [m]
@@ -142,20 +144,44 @@ tspc_node:
     avoid_tight_speed: 1.0
     obstacle_detect_distance: 8.0
     clearance_speed_gain: 0.0
-    plan_consistency_decay: 100.0
+    # 일관성 가중치 거리 감쇠 [m] (먼 구간은 새 정보로 바꿀 수 있게)
+    plan_consistency_decay: 3.0
     rejoin_heading_tolerance: 0.1
     path_kappa_smooth_points: 11
     speed_cmd_accel: 12.0
+    # 언더스티어 보상 K*v^2*kappa. 0 이면 고속 커브에서 0.25~0.35 m 바깥으로 밀려 흔들린다 (DEV_NOTES 7.5)
     understeer_gain: 0.02
+    # Stanley 예측에 odom 측정 요레이트(IMU, 지연 ~5 ms)를 쓰고, pose 지연(PF 모드 ~45 ms)만큼 더 앞을 본다.
+    # 조향 명령으로 계산한 요레이트는 미끄러질 때 틀리고, PF 헤딩은 늦어서 S자에서 늦게 꺾다 스핀했다
+    stanley_yaw_rate_source: "measured"
+    # 0.04 -> 0.03 (2026-11-30): PF 파티클 1000개로 PF 지연이 25 -> 15 ms 로 줄어서 (particle_filter/PF_FIXES.md)
+    pose_latency_time: 0.03
+    # 장애물 접근 감속 곡선 [m/s^2]
     avoid_approach_decel: 4.0
-    speed_cmd_decel: 12.0
+    # 속도 명령 감속률 상한 [m/s^2]. 코너 진입 중 급제동하면 접지를 잃고 바깥으로 밀린다
+    speed_cmd_decel: 6.0
     clearance_speed_gain_hard: 0.0
     plan_stop_after_infeasible: 5
-    avoid_ay_max: 0.0
+    # 회피 경로 곡률 기반 속도 한계의 횡가속도 [m/s^2]
+    avoid_ay_max: 4.0
     replan_reset_distance: 0.0
     planner: dp
-    plan_w_consistency: 3.0
+    # 직전 계획 유지 가중치 (가까운 구간에서 좌우가 막판에 뒤집히지 않게)
+    plan_w_consistency: 6.0
     plan_w_offset: 1.0
-    speed_dec_max: 7.0
+    # 속도 프로파일/경로 곡률 한계의 제동 가정 [m/s^2] (speed_cmd_decel 보다 작게)
+    speed_dec_max: 5.5
     avoid_tracker: pp
     recovery_enable: true
+
+    # ===== 실제 스택(GT/PF) 안정화 (2026-11-28) =====
+    # 경로에서 offline_distance 이상 벗어나 있으면 이 속도로 제한 (실제 스택 출발 위치가 레이스라인에서 0.87 m)
+    offline_speed_limit: 2.0
+    # 고정 주기 제어 [Hz]. PF 모드에서 pose 가 몰려 들어와 큐 1 구독으로는 제어가 ~14 Hz 로 떨어진다
+    control_rate: 50.0
+    # 벽 필터 여유를 거리에 비례해 늘림 [m/m]. PF 헤딩 오차(수 도)로 먼 벽 점이 트랙 안에 찍히는 것 방지
+    wall_margin_range_gain: 0.05
+    # 정지 상태에서 모든 후보가 막힌 채 stuck_time 이 지나면 이 속도로 잠깐 후진 [m/s]
+    # (좁은 시케인을 복구 모드로 지날 때 잠깐씩 막히므로, 대기 시간을 짧게 잡으면 오히려 부딪힌다)
+    stuck_reverse_speed: 0.4
+    stuck_time: 3.0

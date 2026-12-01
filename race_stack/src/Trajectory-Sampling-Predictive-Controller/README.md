@@ -5,7 +5,6 @@
 
 A ROS 2 (Humble) Python controller for F1TENTH-style racing: it follows a precomputed raceline and avoids static obstacles detected with LiDAR.
 
-This version was extended for the ForzaETH race stack (`berlin` map, randomly spawned obstacles). Compared with the upstream controller, steering now comes from a path tracker that follows a planned avoidance path. The sampled candidate trajectories are kept as a collision-safety layer. See [Controller overview](#controller-overview).
 
 ## Repository structure
 
@@ -118,9 +117,9 @@ Each pose message runs this pipeline:
 | | `tspc_params.yaml` (default) | `tspc_params_fast.yaml` (experimental) |
 | --- | --- | --- |
 | Speed | `speed_scale 0.25` (max ~2.6 m/s) | full raceline speed, lateral accel ≤ 8 m/s² |
-| Steering | Pure Pursuit | Stanley + delay compensation (0.04 s); Pure Pursuit while avoiding |
-| Avoidance speed | 1.5 m/s | 1.5 m/s, approached with a 5 m/s² slow-down curve |
-| Recovery mode | off | on |
+| Steering | Pure Pursuit | Stanley + delay compensation (0.04 s + 0.04 s pose latency, measured yaw rate); Pure Pursuit while avoiding |
+| Avoidance speed | 1.5 m/s | 1.5 m/s, approached with a 4 m/s² slow-down curve |
+| Recovery mode | on | on |
 
 Every parameter is documented in Korean comments inside the YAML files. `tspc_params_fast.yaml` overrides values at the bottom of the file.
 
@@ -129,18 +128,23 @@ Every parameter is documented in Korean comments inside the YAML files. `tspc_pa
 These results come from the offline harness (`tools/`) on `berlin` with the race_manager obstacle spawner, using ground-truth pose:
 
 - **Default config:** 40/40 seeds (4 random obstacles, one lap each) completed without collision. Lap ≈ 30–36 s.
-- **Fast config, no obstacles:** flying lap ≈ 9.0 s. This includes an emulated 40 ms sensor/actuation delay and asynchronous scan/pose.
+- **Fast config, no obstacles:** flying lap ≈ 8.8 s, also with 40–60 ms delay and PF-like pose noise. Stanley predicts the pose ahead by `steer_lookahead_time + pose_latency_time` using the measured yaw rate from odom (`stanley_yaw_rate_source: measured`); without this, the PF pose lag made the car spin in the S-bend after the start line (DEV_NOTES 7.5).
 - **Fast config, 2 obstacles, 10 laps per seed:** best flying lap ≈ 11.8–11.9 s. 1 of 4 seeds still had a collision, so treat this config as experimental.
 
 ### Known limitations
 
-- With the default config (`recovery_enable: false`), a chicane of two obstacles about 1 m apart that forces opposite sides can leave the car stopped (`STOP`).
-- Testing used `pose_source:=gt`. With the particle filter (`pose_source:=pf`), poses arrive about 30 ms late and are stamped at publish time. Wall points can then be smeared into phantom obstacles during fast turns. This mode is not tuned yet.
+- **Live stack results** (seed 2026, 2 obstacles):
+  - Default config: no collisions on either pose source. Laps took 30.5–32.7 s on GT and 31.1–32.8 s on PF.
+  - Fast config, GT: 8 clean laps at 11.9–14.0 s, but occasional hairpin collisions remain.
+  - Fast config, PF: slower (13.2–18.4 s) and collides more often, because PF accuracy drops at high speed (p95 ≈ 24 cm, heading p95 ≈ 4°).
+  - See `docs/DEV_NOTES.md`, section 7.
+- **Control loop:** both configs use `control_rate: 50` (timer-driven control) and a scan queue of 1. Without them, the control rate on the live stack collapsed to about 12–14 Hz.
+- **rviz:** in PF mode, rviz2 can use about 2 CPU cores to draw particles. Hiding the particle display frees CPU for the controller.
 - Not tested on a physical car. Check `lidar_x_offset` (base_link → laser), vehicle dimensions, speed limits and the drive speed sign before running on hardware.
 
 ## Offline evaluation tools
 
-`tools/offline_eval.py` and `tools/race_eval.py` run the node code in closed loop with `f110_gym` and the race_manager obstacle placement, without a ROS graph. `race_eval.py` re-draws obstacles every lap like the race manager and reports flying laps. It can also emulate delay and asynchronous sensors (`--obs-delay`, `--cmd-delay`, `--live`).
+`tools/offline_eval.py` and `tools/race_eval.py` run the node code in closed loop with `f110_gym` and the race_manager obstacle placement, without a ROS graph. `race_eval.py` re-draws obstacles every lap like the race manager and reports flying laps. It can also emulate delay, asynchronous sensors and PF-like pose noise (`--obs-delay`, `--cmd-delay`, `--live`, `--pose-noise pos_m,yaw_deg`). `--start x,y,yaw` starts from the live-stack spawn pose (`0.5,1.25,-0.7`) and counts laps at the finish line.
 
 ```bash
 source /opt/ros/humble/setup.bash && source ~/forza_ws/race_stack/install/setup.bash

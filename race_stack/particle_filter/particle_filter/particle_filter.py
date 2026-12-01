@@ -28,6 +28,8 @@ from rclpy.node import Node
 import numpy as np
 import range_libc
 import time
+import math
+import collections
 from threading import Lock
 from particle_filter import utils as Utils
 
@@ -85,6 +87,18 @@ class ParticleFiler(Node):
         self.declare_parameter('motion_dispersion_theta')
         self.declare_parameter('scan_topic')
         self.declare_parameter('odometry_topic')
+        # (2026-11-30 추가) 시각 동기화 / 지연 보상 / 시각화 주기 / 이동량 비례 모션 잡음
+        self.declare_parameter('sync_scan_odom', True)
+        self.declare_parameter('predict_to_latest_odom', True)
+        self.declare_parameter('predict_to_now', True)
+        self.declare_parameter('predict_max_time', 0.1)
+        self.declare_parameter('viz_rate', 10.0)
+        self.declare_parameter('motion_noise_scaled', False)
+        self.declare_parameter('motion_noise_x_per_m', 0.1)
+        self.declare_parameter('motion_noise_y_per_m', 0.05)
+        self.declare_parameter('motion_noise_theta_per_rad', 0.2)
+        self.declare_parameter('motion_noise_theta_per_m', 0.05)
+        self.declare_parameter('log_timing', False)
 
         # parameters
         self.ANGLE_STEP           = self.get_parameter('angle_step').value
@@ -110,6 +124,34 @@ class ParticleFiler(Node):
         self.MOTION_DISPERSION_X     = self.get_parameter('motion_dispersion_x').value
         self.MOTION_DISPERSION_Y     = self.get_parameter('motion_dispersion_y').value
         self.MOTION_DISPERSION_THETA = self.get_parameter('motion_dispersion_theta').value
+
+        # scan 시각에 맞춘 odom 으로 MCL 을 돌리고, 결과를 최신 odom 시각까지 예측해서 발행
+        self.SYNC_SCAN_ODOM = bool(self.get_parameter('sync_scan_odom').value)
+        self.PREDICT_TO_LATEST = bool(self.get_parameter('predict_to_latest_odom').value)
+        # 최신 odom 시각에서 발행 순간(now)까지 EKF 속도/요레이트로 더 예측하고 stamp 를 now 로 찍는다
+        self.PREDICT_TO_NOW = bool(self.get_parameter('predict_to_now').value)
+        self.PREDICT_MAX_T = float(self.get_parameter('predict_max_time').value)
+        viz_rate = float(self.get_parameter('viz_rate').value)
+        self.VIZ_PERIOD = 1.0 / viz_rate if viz_rate > 0.0 else 0.0
+        self.last_viz_time = 0.0
+        # 모션 잡음을 이동량에 비례시킴: sigma = motion_dispersion_* (하한) + 비례항
+        self.MOTION_NOISE_SCALED = bool(self.get_parameter('motion_noise_scaled').value)
+        self.NOISE_X_PER_M = float(self.get_parameter('motion_noise_x_per_m').value)
+        self.NOISE_Y_PER_M = float(self.get_parameter('motion_noise_y_per_m').value)
+        self.NOISE_TH_PER_RAD = float(self.get_parameter('motion_noise_theta_per_rad').value)
+        self.NOISE_TH_PER_M = float(self.get_parameter('motion_noise_theta_per_m').value)
+        self.LOG_TIMING = bool(self.get_parameter('log_timing').value)
+        self._timing = {'n': 0, 'sum': 0.0, 'max': 0.0, 't0': time.time()}
+
+        # odom 이력 (시각, x, y, theta) 과 scan 시각
+        self.odom_hist = collections.deque(maxlen=200)
+        self.scan_stamp = None          # 최신 scan 의 시각 [s]
+        self.scan_stamp_msg = None
+        self.mcl_odom_pose = None       # 직전 MCL 이 끝난 시점(scan 시각)의 odom 자세
+        self.use_header_stamps = None   # None: 아직 판정 전
+        self.latest_odom_stamp_msg = None
+        self.scan_seq = 0
+        self.mcl_scan_seq = -1          # 직전 MCL 에 쓴 scan 번호 (같은 scan 으로 두 번 갱신하지 않음)
         
         # various data containers used in the MCL algorithm
         self.MAX_RANGE_PX = None
@@ -264,7 +306,7 @@ class ParticleFiler(Node):
         # also publish odometry to facilitate getting the localization pose
         if self.PUBLISH_ODOM:
             odom = Odometry()
-            odom.header.stamp = self.get_clock().now().to_msg()
+            odom.header.stamp = stamp
             odom.header.frame_id = 'map'
             odom.pose.pose.position.x = pose[0]
             odom.pose.pose.position.y = pose[1]
@@ -276,22 +318,29 @@ class ParticleFiler(Node):
         
         return
 
+    def publish_pose(self, pose, stamp):
+        '''
+        추정 자세를 /pf/viz/inferred_pose 로 발행한다.
+        (원래는 visualize() 안에 있어서 viz=0 이면 주행에 쓰는 자세까지 끊겼다)
+        '''
+        ps = PoseStamped()
+        ps.header.stamp = stamp
+        ps.header.frame_id = 'map'
+        ps.pose.position.x = float(pose[0])
+        ps.pose.position.y = float(pose[1])
+        ps.pose.orientation = Utils.angle_to_quaternion(pose[2])
+        self.pose_pub.publish(ps)
+
     def visualize(self):
         '''
-        Publish various visualization messages.
+        Publish various visualization messages (파티클, 가짜 scan). viz_rate 로 주기를 제한한다.
         '''
         if not self.DO_VIZ:
             return
-
-        if self.pose_pub.get_subscription_count() > 0 and isinstance(self.inferred_pose, np.ndarray):
-            # Publish the inferred pose for visualization
-            ps = PoseStamped()
-            ps.header.stamp = self.get_clock().now().to_msg()
-            ps.header.frame_id = 'map'
-            ps.pose.position.x = self.inferred_pose[0]
-            ps.pose.position.y = self.inferred_pose[1]
-            ps.pose.orientation = Utils.angle_to_quaternion(self.inferred_pose[2])
-            self.pose_pub.publish(ps)
+        now = time.time()
+        if self.VIZ_PERIOD > 0.0 and now - self.last_viz_time < self.VIZ_PERIOD:
+            return
+        self.last_viz_time = now
 
         if self.particle_pub.get_subscription_count() > 0:
             # publish a downsampled version of the particle distribution to avoid a lot of latency
@@ -349,6 +398,10 @@ class ParticleFiler(Node):
         # Inf/NaN 처리: Inf는 최대거리로, NaN은 최대거리(또는 0)로 통일
         r[~np.isfinite(r)] = self.MAX_RANGE_METERS
         self.downsampled_ranges = r
+        # scan 시각: header stamp 와 수신 시각을 둘 다 저장 (어느 쪽을 쓸지는 update 에서 판정)
+        self.scan_stamp_msg = msg.header.stamp
+        self.scan_times = (Utils_stamp(msg.header.stamp), time.time())
+        self.scan_seq += 1
         self.lidar_initialized = True
 
     def odomCB(self, msg):
@@ -371,13 +424,23 @@ class ParticleFiler(Node):
             delta = np.array([position - self.last_pose[0:2]]).transpose()
             local_delta = (rot*delta).transpose()
             
-            self.odometry_data = np.array([local_delta[0,0], local_delta[0,1], orientation - self.last_pose[2]])
+            # 각도 차이를 [-pi, pi] 로 감싼다 (원래는 +-pi 경계에서 2pi 가 튀었다)
+            self.odometry_data = np.array([local_delta[0,0], local_delta[0,1], wrap_angle(orientation - self.last_pose[2])])
             self.last_pose = pose
             self.last_stamp = msg.header.stamp
             self.odom_initialized = True
         else:
             self.get_logger().info('...Received first Odometry message')
             self.last_pose = pose
+
+        # odom 이력: (header 시각, 수신 시각, x, y, 연속 theta)
+        th = orientation
+        if self.odom_hist:
+            th = self.odom_hist[-1][4] + wrap_angle(orientation - self.odom_hist[-1][4])
+        tw = msg.twist.twist
+        self.odom_hist.append((Utils_stamp(msg.header.stamp), time.time(), position[0], position[1], th,
+                               tw.linear.x, tw.linear.y, tw.angular.z))
+        self.latest_odom_stamp_msg = msg.header.stamp
 
         # this topic is slower than lidar, so update every time we receive a message
         self.update()
@@ -515,9 +578,16 @@ class ParticleFiler(Node):
         self.local_deltas[:,2] = action[2]
 
         proposal_dist[:,:] += self.local_deltas
-        proposal_dist[:,0] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_X,size=self.MAX_PARTICLES)
-        proposal_dist[:,1] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_Y,size=self.MAX_PARTICLES)
-        proposal_dist[:,2] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_THETA,size=self.MAX_PARTICLES)
+        sx, sy, sth = self.MOTION_DISPERSION_X, self.MOTION_DISPERSION_Y, self.MOTION_DISPERSION_THETA
+        if self.MOTION_NOISE_SCALED:
+            # 이번 업데이트 동안 움직인 만큼 잡음을 키운다 (원래는 정지/고속 모두 같은 잡음)
+            dist = math.hypot(action[0], action[1])
+            sx += self.NOISE_X_PER_M * dist
+            sy += self.NOISE_Y_PER_M * dist
+            sth += self.NOISE_TH_PER_RAD * abs(action[2]) + self.NOISE_TH_PER_M * dist
+        proposal_dist[:,0] += np.random.normal(loc=0.0,scale=sx,size=self.MAX_PARTICLES)
+        proposal_dist[:,1] += np.random.normal(loc=0.0,scale=sy,size=self.MAX_PARTICLES)
+        proposal_dist[:,2] += np.random.normal(loc=0.0,scale=sth,size=self.MAX_PARTICLES)
 
     def sensor_model(self, proposal_dist, obs, weights):
         '''
@@ -693,49 +763,165 @@ class ParticleFiler(Node):
     
     def expected_pose(self):
         # returns the expected value of the pose given the particle distribution
-        return np.dot(self.particles.transpose(), self.weights)
+        # 각도는 원형 평균 (산술 평균은 +-pi 를 걸친 분포에서 반대 방향이 된다)
+        pose = np.dot(self.particles.transpose(), self.weights)
+        pose[2] = math.atan2(np.dot(np.sin(self.particles[:,2]), self.weights),
+                             np.dot(np.cos(self.particles[:,2]), self.weights))
+        return pose
+
+    def odom_at(self, t, use_header):
+        '''odom 이력에서 시각 t 의 자세 (x, y, theta) 를 선형 보간한다. 범위 밖이면 끝값.'''
+        k = 0 if use_header else 1
+        H = self.odom_hist
+        if t >= H[-1][k]:
+            return np.array(H[-1][2:5])
+        if t <= H[0][k]:
+            return np.array(H[0][2:5])
+        for i in range(len(H) - 1, 0, -1):
+            if H[i - 1][k] <= t:
+                a, b = H[i - 1], H[i]
+                span = b[k] - a[k]
+                w = (t - a[k]) / span if span > 1e-9 else 1.0
+                return np.array([a[j] + w * (b[j] - a[j]) for j in (2, 3, 4)])
+        return np.array(H[-1][2:5])
+
+    def predict_output(self, pose_at_scan_odom, odom_scan):
+        '''
+        MCL 결과(scan 시각)를 발행용 자세로 만든다.
+        1) scan 시각 ~ 최신 odom 시각: odom 변화량을 더한다 (predict_to_latest_odom)
+        2) 최신 odom 시각 ~ 지금: 최신 odom 의 속도/요레이트로 등속 예측 (predict_to_now)
+        stamp 는 (2)를 했으면 지금, 아니면 최신 odom 시각.
+        '''
+        H = self.odom_hist[-1]
+        latest = np.array(H[2:5])
+        out = compose_pose(pose_at_scan_odom, relative_pose(odom_scan, latest))
+        if self.PREDICT_TO_NOW:
+            now_msg = self.get_clock().now()
+            t_now = now_msg.nanoseconds * 1e-9
+            t_latest = H[0] if self.use_header_stamps else H[1]
+            dt = min(max(t_now - t_latest, 0.0), self.PREDICT_MAX_T)
+            vx, vy, wz = H[5], H[6], H[7]
+            # odom twist 는 차체(base_link) 좌표계
+            d = np.array([vx * dt - 0.5 * vy * wz * dt * dt, vy * dt + 0.5 * vx * wz * dt * dt, wz * dt])
+            out = compose_pose(out, d)
+            return out, now_msg.to_msg()
+        stamp = self.latest_odom_stamp_msg if self.use_header_stamps else self.get_clock().now().to_msg()
+        return out, stamp
+
+    def choose_clock(self):
+        '''scan 과 odom 의 header stamp 가 같은 시계면 stamp 를, 아니면 수신 시각을 쓴다.'''
+        if self.use_header_stamps is None:
+            ts, to = self.scan_times[0], self.odom_hist[-1][0]
+            self.use_header_stamps = ts > 0.0 and to > 0.0 and abs(ts - to) < 0.5
+            self.get_logger().info('scan/odom sync uses ' + ('header stamps' if self.use_header_stamps else
+                                   f'receive times (stamps differ: scan {ts:.3f}, odom {to:.3f})'))
+        return self.use_header_stamps
 
     def update(self):
         '''
         Apply the MCL function to update particle filter state. 
 
         Ensures the state is correctly initialized, and acquires the state lock before proceeding.
+
+        (2026-11-30 수정)
+        - sync_scan_odom: 모션 모델 입력을 "직전 scan 시각 ~ 이번 scan 시각"의 odom 변화량으로 계산한다.
+          원래는 odom 도착 간격의 변화량을 쓰고 scan 은 그 시각과 상관없는 최신 것을 썼다.
+        - predict_to_latest_odom: MCL 결과(scan 시각의 자세)에 "scan 시각 ~ 최신 odom 시각"의
+          odom 변화량을 더해 발행하고, stamp 는 최신 odom 시각으로 찍는다 (지연 보상).
+        - 추정 자세는 시각화와 별도로 항상 발행한다.
         '''
-        if self.lidar_initialized and self.odom_initialized and self.map_initialized:
-            if self.state_lock.locked():
-                self.get_logger().info('Concurrency error avoided')
+        if not (self.lidar_initialized and self.odom_initialized and self.map_initialized):
+            return
+        if self.state_lock.locked():
+            self.get_logger().info('Concurrency error avoided')
+            return
+        self.state_lock.acquire()
+        self.timer.tick()
+        self.iters += 1
+        t1 = time.time()
+
+        observation = np.copy(self.downsampled_ranges).astype(np.float32)
+        sync = self.SYNC_SCAN_ODOM and len(self.odom_hist) >= 2
+        if sync and self.scan_seq == self.mcl_scan_seq and isinstance(self.inferred_pose, np.ndarray):
+            # 새 scan 이 없으면 MCL 은 건너뛰고, 직전 결과를 최신 odom 까지 예측해서 발행만 한다
+            self.state_lock.release()
+            if self.PREDICT_TO_LATEST:
+                out_pose, stamp = self.predict_output(self.inferred_pose, self.mcl_odom_pose)
+                self.publish_pose(out_pose, stamp)
+                self.publish_tf(out_pose, stamp)
+            return
+        self.mcl_scan_seq = self.scan_seq
+        if sync:
+            use_header = self.choose_clock()
+            t_scan = self.scan_times[0] if use_header else self.scan_times[1]
+            odom_scan = self.odom_at(t_scan, use_header)
+            if self.mcl_odom_pose is None:
+                action = np.zeros(3)
             else:
-                self.state_lock.acquire()
-                self.timer.tick()
-                self.iters += 1
+                action = relative_pose(self.mcl_odom_pose, odom_scan)
+            self.mcl_odom_pose = odom_scan
+            self.odometry_data = np.zeros(3)
+        else:
+            action = np.copy(self.odometry_data)
+            self.odometry_data = np.zeros(3)
 
-                t1 = time.time()
-                observation = np.copy(self.downsampled_ranges).astype(np.float32)
-                action = np.copy(self.odometry_data)
-                self.odometry_data = np.zeros(3)
+        # run the MCL update algorithm
+        self.MCL(action, observation)
 
-                # run the MCL update algorithm
-                self.MCL(action, observation)
+        # compute the expected value of the robot pose
+        self.inferred_pose = self.expected_pose()
+        # laser to base_link
+        self.inferred_pose[0] = self.inferred_pose[0] - 0.27 * np.cos(self.inferred_pose[2])
+        self.inferred_pose[1] = self.inferred_pose[1] - 0.27 * np.sin(self.inferred_pose[2])
+        self.state_lock.release()
 
-                # compute the expected value of the robot pose
-                self.inferred_pose = self.expected_pose()
-                # laser to base_link
-                self.inferred_pose[0] = self.inferred_pose[0] - 0.27 * np.cos(self.inferred_pose[2])
-                self.inferred_pose[1] = self.inferred_pose[1] - 0.27 * np.sin(self.inferred_pose[2])
-                self.state_lock.release()
-                t2 = time.time()
+        out_pose = self.inferred_pose
+        if sync and self.PREDICT_TO_LATEST:
+            out_pose, stamp = self.predict_output(self.inferred_pose, odom_scan)
+        elif sync and use_header:
+            stamp = self.scan_stamp_msg
+        else:
+            stamp = self.get_clock().now().to_msg()
 
-                # publish transformation frame based on inferred pose
-                self.publish_tf(self.inferred_pose, self.last_stamp)
+        self.publish_pose(out_pose, stamp)
+        # publish transformation frame based on inferred pose
+        self.publish_tf(out_pose, stamp)
+        t2 = time.time()
 
-                # this is for tracking particle filter speed
-                ips = 1.0 / (t2 - t1)
-                self.smoothing.append(ips)
-                if self.iters % 10 == 0:
-                    # self.get_logger().info(str(['iters per sec:', int(self.timer.fps()), ' possible:', int(self.smoothing.mean())]))
-                    pass
+        # this is for tracking particle filter speed
+        self.smoothing.append(1.0 / max(t2 - t1, 1e-6))
+        if self.LOG_TIMING:
+            st = self._timing
+            st['n'] += 1
+            st['sum'] += t2 - t1
+            st['max'] = max(st['max'], t2 - t1)
+            if t2 - st['t0'] >= 2.0:
+                self.get_logger().info(f"[timing] update {st['n'] / (t2 - st['t0']):.1f} Hz, "
+                                       f"mean {st['sum'] / st['n'] * 1e3:.1f} ms, max {st['max'] * 1e3:.1f} ms")
+                self._timing = {'n': 0, 'sum': 0.0, 'max': 0.0, 't0': t2}
 
-                self.visualize()
+        self.visualize()
+
+
+def wrap_angle(a):
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def Utils_stamp(stamp):
+    return stamp.sec + stamp.nanosec * 1e-9
+
+
+def relative_pose(a, b):
+    '''a 좌표계에서 본 b 의 자세 (dx, dy, dtheta).'''
+    c, s = math.cos(a[2]), math.sin(a[2])
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    return np.array([c * dx + s * dy, -s * dx + c * dy, wrap_angle(b[2] - a[2])])
+
+
+def compose_pose(p, d):
+    '''자세 p 에서 상대 이동 d 를 더한 자세.'''
+    c, s = math.cos(p[2]), math.sin(p[2])
+    return np.array([p[0] + c * d[0] - s * d[1], p[1] + s * d[0] + c * d[1], wrap_angle(p[2] + d[2])])
 
 # import argparse
 # import sys

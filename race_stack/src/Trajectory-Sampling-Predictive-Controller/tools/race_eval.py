@@ -50,8 +50,11 @@ class Spawner:
         return recipe, chosen
 
 
-def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live=False):
+def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live=False, start=None,
+        pose_noise=None, noise_seed=0):
     import collections
+    nrng = np.random.default_rng(noise_seed)
+    nstate = np.zeros(3)   # PF 같은 상관 잡음 (x, y, yaw), 시정수 0.1 s
     sim_params = {k: float(v) for k, v in yaml.safe_load(open(h.SIM_PARAMS)).items()}
     env = h.gym.make('f110_gym:f110-v1', map=f'{h.MAP_DIR}/berlin', map_ext='.png',
                      params=sim_params, num_agents=1, disable_env_checker=True).unwrapped
@@ -69,7 +72,9 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
         node.get_logger().set_level(rclpy.logging.LoggingSeverity.ERROR)
 
     wp = node.waypoints
-    obs, _, _, _ = env.reset(poses=np.array([[wp[0, 1], wp[0, 2], wp[0, 3]]]))
+    pose0 = start if start is not None else (wp[0, 1], wp[0, 2], wp[0, 3])
+    obs, _, _, _ = env.reset(poses=np.array([list(pose0)]))
+    crossings = 0 if start is not None else 1   # 실제 스택: 첫 결승선 통과에서 계측 시작
     scan = LaserScan()
     scan.angle_min = -4.7 / 2
     scan.angle_increment = 4.7 / 1079
@@ -86,6 +91,7 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
     vmax = 0.0
     dd = []
     jumps = []
+    s_prev_line = None
     stop_t = [0.0, []]
     def stamp(msg, t):
         msg.header.stamp.sec = int(t)
@@ -107,13 +113,21 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
             od = Odometry()
             if live:
                 stamp(od, t_o)
-            od.pose.pose.position.x = float(obs['poses_x'][0])
-            od.pose.pose.position.y = float(obs['poses_y'][0])
-            th = float(obs['poses_theta'][0])
+            nx = ny = nth = 0.0
+            if pose_noise:
+                a = math.exp(-0.02 / 0.1)
+                sd = np.array([pose_noise[0], pose_noise[0], math.radians(pose_noise[1])])
+                nstate = a * nstate + math.sqrt(1 - a * a) * sd * nrng.standard_normal(3)
+                nx, ny, nth = nstate
+            od.pose.pose.position.x = float(obs['poses_x'][0]) + nx
+            od.pose.pose.position.y = float(obs['poses_y'][0]) + ny
+            th = float(obs['poses_theta'][0]) + nth
             od.pose.pose.orientation.z = math.sin(th / 2)
             od.pose.pose.orientation.w = math.cos(th / 2)
             od.twist.twist.linear.x = float(obs['linear_vels_x'][0])
             od.twist.twist.linear.y = float(obs['linear_vels_y'][0])
+            # 요레이트는 IMU 처럼 지연 없이 (실제 스택: GT 대비 ~5 ms)
+            od.twist.twist.angular.z = float(obs_now['ang_vels_z'][0])
             node.pose_update(od)
             m = node.drive_pub.last
             cmd_q.append((m.drive.steering_angle, m.drive.speed))
@@ -124,7 +138,7 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
                     stop_t[1].append([round(clock['t'], 2), clock['t'], round(float(node.s[node.prev_idx]), 1)])
                 stop_t[1][-1][1] = clock['t']
 
-            px, py = od.pose.pose.position.x, od.pose.pose.position.y
+            px, py = float(obs['poses_x'][0]), float(obs['poses_y'][0])
             i = int(np.argmin((wp[:, 1] - px) ** 2 + (wp[:, 2] - py) ** 2))
             s = node.s[i]
             if node.mode == 'FOLLOW':
@@ -135,7 +149,19 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
                     jumps.append((round(s_prev, 1), round(s, 1)))
                 progress += dsp
             s_prev = s
-            if progress >= (len(lap_times) + 1) * L:
+            crossed = False
+            if start is not None:
+                # 결승선(s=0) 통과 기준 (race_manager scorer 와 동일): 첫 통과 = 계측 시작
+                if s_prev_line is not None and s_prev_line > 0.75 * L and s < 0.25 * L:
+                    crossings += 1
+                    crossed = True
+                s_prev_line = s
+                if crossed and crossings == 1:
+                    lap_t0 = clock['t']
+                    crossed = False
+            elif progress >= (len(lap_times) + 1) * L:
+                crossed = True
+            if crossed:
                 lap_times.append(round(clock['t'] - lap_t0, 2))
                 lap_t0 = clock['t']
                 if len(lap_times) >= laps:
@@ -176,6 +202,9 @@ def main():
     ap.add_argument('--obs-delay', type=int, default=0, help='관측 지연 (10 ms 스텝)')
     ap.add_argument('--cmd-delay', type=int, default=0, help='명령 지연 (20 ms 제어 주기)')
     ap.add_argument('--live', action='store_true', help='scan 100 Hz + 타임스탬프 (실제 스택과 같은 비동기 조건)')
+    ap.add_argument('--pose-noise', default='', help='pos_std_m,yaw_std_deg: pose 에 시정수 0.1 s 상관 잡음 (PF 모사)')
+    ap.add_argument('--noise-seed', type=int, default=0)
+    ap.add_argument('--start', default='', help='x,y,yaw 출발 자세 (실제 스택: 0.5,1.25,-0.7). 지정하면 결승선 통과 기준으로 랩을 센다')
     a = ap.parse_args()
     rclpy.init(args=['--ros-args', '-r', '__node:=tspc_node', '--params-file', a.params,
                      '-p', f'map_dir:={h.MAP_DIR}', '-p', 'map_name:=berlin']
@@ -190,7 +219,9 @@ def main():
         seeds = list(range(lo, hi + 1))
     for seed in seeds:
         sp = None if seed is None else Spawner(track, seed, rm, a.nobs)
-        r = run(mod, sp, a.laps, a.tmax, a.verbose, a.obs_delay, a.cmd_delay, a.live)
+        st0 = tuple(float(v) for v in a.start.split(',')) if a.start else None
+        pn = tuple(float(v) for v in a.pose_noise.split(',')) if a.pose_noise else None
+        r = run(mod, sp, a.laps, a.tmax, a.verbose, a.obs_delay, a.cmd_delay, a.live, st0, pn, a.noise_seed)
         flying = r['laps'][1:]
         print(f"seed={seed} {r['result']} laps={r['laps']} best_flying="
               f"{min(flying) if flying else None} vmax={r['vmax']} fan_override={r['fan']} d_rms={r['drms']} s_jumps={r['jumps']} stop_time={r['stop']} stops(t,dur,s)={r['stops']}", flush=True)
