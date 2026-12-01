@@ -138,7 +138,8 @@ class SuddenObstacle(Node):
         if in_event and last is not None:
             last['crash'] = m.data
             last['crash_after_s'] = round(now - self.t0 - last['t'], 2)
-        self.get_logger().warn(f"collision ({m.data}) at s={self.s_prev:.1f}"
+        where = f"{self.s_prev:.1f}" if self.s_prev is not None else "?"
+        self.get_logger().warn(f"collision ({m.data}) at s={where}"
                                + (f", {now - self.t0 - last['t']:.2f} s after event {len(self.events)}" if in_event else ''))
         self.write()
 
