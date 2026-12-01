@@ -255,6 +255,7 @@ class MPCNode(Node):
 
         # 차체 가장자리 ~ 장애물 점 사이 간격: 최소(hard) / 원하는(soft) 값
         self.min_clear = float(gp("avoid_min_clearance"))
+        self.prefer_gap = float(gp("avoid_prefer_gap_width"))
         self.clear = max(float(gp("avoid_clearance")), self.min_clear)
         # 차체 가장자리 ~ 트랙 경계 사이 간격: 최소 / 원하는 값
         self.edge_min = float(gp("track_boundary_min_margin"))
@@ -879,10 +880,46 @@ class MPCNode(Node):
                     d0 = float(np.clip(dp0, dg[0], dg[-1]))
                     slope0 = float(np.interp(0.0, pr, np.gradient(pd, pr)))
 
-        def solve(min_clear, edge_min, max_slope, cm=None):
+        def narrow_gap_mask():
+            """
+            통과 폭이 prefer_gap 보다 좁은 쪽의 칸. 같은 station 에 prefer_gap 이상인 다른 쪽이 있을 때만 표시한다.
+            좁은 쪽밖에 없으면 표시하지 않는다 (막지 않는다).
+            """
+            wall = room + vh                                  # 차 중심 ~ 벽/경계
+            near_obs = clear_map + vh                         # 차 중심 ~ 장애물 점 (절댓값)
+            s_half = 0.5 * self.settings.veh_length + self.s_margin
+            mask = np.zeros((N, D), dtype=bool)
+            for k in range(N):
+                od = np.sort(obs['d'][(obs['s'] - s_half <= st[k]) & (st[k] <= obs['s'] + s_half + self.obs_depth)])
+                if od.size == 0:
+                    continue
+                # 점 사이 간격이 prefer_gap 보다 좁으면 한 장애물로 묶고, 그 구간으로 좌우를 나눈다
+                cut = np.nonzero(np.diff(od) >= self.prefer_gap)[0]
+                first = np.concatenate(([0], cut + 1))
+                last = np.concatenate((cut, [od.size - 1]))
+                inside = np.zeros(D, dtype=bool)
+                for i, j in zip(first, last):
+                    inside |= (dg >= od[i] - 0.5 * self.DP_DD) & (dg <= od[j] + 0.5 * self.DP_DD)
+                free = (wall[k] > 0.0) & ~inside
+                edges = np.diff(np.concatenate(([0], free.astype(int), [0])))
+                runs = list(zip(np.nonzero(edges == 1)[0], np.nonzero(edges == -1)[0]))
+                # 틈의 폭: 벽까지 + 장애물까지 거리의 합. 장애물 사이의 틈은 칸 수로 상한을 둔다
+                width = [min((b - a + 1) * self.DP_DD, float(np.max(wall[k, a:b] + near_obs[k, a:b])))
+                         for a, b in runs]
+                if not any(g >= self.prefer_gap for g in width):
+                    continue
+                mask[k] |= inside
+                for (a, b), g in zip(runs, width):
+                    if g < self.prefer_gap:
+                        mask[k, a:b] = True
+            return mask
+
+        def solve(min_clear, edge_min, max_slope, cm=None, avoid_mask=None):
             """hard 제약(최소 여유, 최대 횡기울기)을 주고 DP 를 푼다. 해가 없으면 None."""
             cm = clear_map if cm is None else cm
             blocked = (room < edge_min) | (cm < min_clear)
+            if avoid_mask is not None:
+                blocked = blocked | avoid_mask
             blocked[0] = False          # 현재 위치 station 은 제약하지 않는다 (이미 그 자리에 있음)
             nc = np.where(blocked, np.inf, node_cost)
             step = dg[None, :] - dg[:, None]                    # i -> j
@@ -934,6 +971,12 @@ class MPCNode(Node):
                 if np.isfinite(costs[b]):
                     sol = (cands[b], blocked)
                     used_lattice = True
+        if sol is None and self.prefer_gap > 0.0 and obs['s'].size:
+            # 넓은 쪽이 있으면 좁은 쪽을 피해서 먼저 푼다. 해가 없으면 아래에서 원래 조건으로 다시 푼다
+            narrow = narrow_gap_mask()
+            if np.any(narrow):
+                sol = solve(self.min_clear + hard_extra, self.edge_min + hard_extra, self.max_slope,
+                            avoid_mask=narrow)
         if sol is None:
             sol = solve(self.min_clear + hard_extra, self.edge_min + hard_extra, self.max_slope)
         self.plan_relaxed = False
@@ -1400,6 +1443,7 @@ class MPCNode(Node):
         # DP 경로 계획
         dp("avoid_clearance", 0.20)
         dp("avoid_min_clearance", 0.06)
+        dp("avoid_prefer_gap_width", 0.0)
         dp("track_boundary_margin", 0.20)
         dp("track_boundary_min_margin", 0.05)
         dp("avoid_longitudinal_margin", 0.05)
