@@ -8,6 +8,8 @@ from nav_msgs.msg import Odometry
 from frenet_conversion.frenet_converter import FrenetConverter
 import numpy as np
 from tf_transformations import euler_from_quaternion
+from collections import deque
+import math
 
 
 class FrenetOdomRepublisher(Node):
@@ -19,6 +21,13 @@ class FrenetOdomRepublisher(Node):
         # ground truth to take localisation out of the loop when debugging control.
         self.declare_parameter('pose_topic', '/pf/viz/inferred_pose')
         pose_topic = self.get_parameter('pose_topic').value
+        # pf 지연 보상: pf 위치(그 위치를 계산한 odom 시각) 이후 EKF가 측정한 이동량을 더해 현재 위치를 낸다.
+        # pf는 갱신 한 번에 수십 ms가 걸려 위치가 실제보다 늦다. map->odom 보정과 같은 방식이다.
+        self.declare_parameter('latency_compensation', False)
+        self.declare_parameter('latency_compensation_max', 0.3)   # 이보다 오래된 pf 위치는 보상하지 않음 [s]
+        self.comp = bool(self.get_parameter('latency_compensation').value)
+        self.comp_max = float(self.get_parameter('latency_compensation_max').value)
+        self.ekf_hist = deque(maxlen=200)   # (stamp, x, y, yaw)
 
         # ----------------- General parameters -----------------
         self.has_global_trajectory = False
@@ -69,6 +78,45 @@ class FrenetOdomRepublisher(Node):
     def pose_callback(self, msg: PoseStamped):
         self.latest_pose = msg
 
+    @staticmethod
+    def _t(stamp):
+        return stamp.sec + stamp.nanosec * 1e-9
+
+    def compensate(self, pose_msg: PoseStamped, odom_msg: Odometry, theta: float) -> PoseStamped:
+        """pf 위치를 EKF 메시지 시각까지 EKF 이동량으로 앞당긴다. 보상할 수 없으면 원래 위치를 그대로 쓴다."""
+        q = odom_msg.pose.pose.orientation
+        t_now = self._t(odom_msg.header.stamp)
+        e_now = (t_now, odom_msg.pose.pose.position.x, odom_msg.pose.pose.position.y,
+                 euler_from_quaternion([q.x, q.y, q.z, q.w])[2])
+        if not self.ekf_hist or t_now > self.ekf_hist[-1][0]:
+            self.ekf_hist.append(e_now)
+        t_pf = self._t(pose_msg.header.stamp)
+        dt = t_now - t_pf
+        if dt <= 0.0 or dt > self.comp_max or self.ekf_hist[0][0] > t_pf:
+            return pose_msg
+        # pf 시각의 EKF 자세 (앞뒤 메시지 선형 보간)
+        h = self.ekf_hist
+        j = next(k for k in range(len(h) - 1, -1, -1) if h[k][0] <= t_pf)
+        a = h[j]; b = h[min(j + 1, len(h) - 1)]
+        w = 0.0 if b[0] <= a[0] else (t_pf - a[0]) / (b[0] - a[0])
+        dyaw_ab = math.atan2(math.sin(b[3] - a[3]), math.cos(b[3] - a[3]))
+        ex, ey, eyaw = a[1] + w * (b[1] - a[1]), a[2] + w * (b[2] - a[2]), a[3] + w * dyaw_ab
+        # EKF 이동량을 pf 시각의 차체 좌표로 바꿔 pf 자세에 더한다
+        c, s_ = math.cos(eyaw), math.sin(eyaw)
+        gx, gy = e_now[1] - ex, e_now[2] - ey
+        lx, ly = c * gx + s_ * gy, -s_ * gx + c * gy
+        dyaw = math.atan2(math.sin(e_now[3] - eyaw), math.cos(e_now[3] - eyaw))
+        c, s_ = math.cos(theta), math.sin(theta)
+        out = PoseStamped()
+        out.header.frame_id = pose_msg.header.frame_id
+        out.header.stamp = odom_msg.header.stamp
+        out.pose.position.x = pose_msg.pose.position.x + c * lx - s_ * ly
+        out.pose.position.y = pose_msg.pose.position.y + s_ * lx + c * ly
+        yaw = theta + dyaw
+        out.pose.orientation.z = math.sin(yaw / 2.0)
+        out.pose.orientation.w = math.cos(yaw / 2.0)
+        return out
+
     def odom_callback(self, odom_msg: Odometry):
         # ---------- pose 준비 ----------
         if self.latest_pose is None or not self.has_global_trajectory:
@@ -79,6 +127,12 @@ class FrenetOdomRepublisher(Node):
         pose = pose_msg.pose.position
         quat = pose_msg.pose.orientation
         theta = euler_from_quaternion([quat.x, quat.y, quat.z, quat.w])[2]
+
+        if self.comp:
+            pose_msg = self.compensate(pose_msg, odom_msg, theta)
+            pose = pose_msg.pose.position
+            quat = pose_msg.pose.orientation
+            theta = euler_from_quaternion([quat.x, quat.y, quat.z, quat.w])[2]
 
         # ---------- velocity 준비 (EKF 속도) ----------
         vel = odom_msg.twist.twist  # linear + angular 모두 포함됨

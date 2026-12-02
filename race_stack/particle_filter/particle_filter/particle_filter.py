@@ -83,6 +83,13 @@ class ParticleFiler(Node):
         self.declare_parameter('motion_dispersion_x')
         self.declare_parameter('motion_dispersion_y')
         self.declare_parameter('motion_dispersion_theta')
+        # 이동량에 비례하는 분산 계수 (0 = 사용 안 함). 갱신 한 번의 이동량 [m], 회전량 [rad]에 곱해 위 고정 분산에 더한다.
+        self.declare_parameter('motion_dispersion_x_per_m', 0.0)
+        self.declare_parameter('motion_dispersion_y_per_m', 0.0)
+        self.declare_parameter('motion_dispersion_theta_per_rad', 0.0)
+        # 센서 모델을 로그 영역에서 계산 (False = 기존 range_libc 곱셈). 빔 확률을 곱하면 입자가 조금만 어긋나도
+        # 가중치가 전부 0으로 언더플로되어 균등 리셋 -> 위치 상실이 된다. 로그 합에서 최댓값을 빼면 언더플로가 없다.
+        self.declare_parameter('log_sensor_model', False)
         self.declare_parameter('scan_topic')
         self.declare_parameter('odometry_topic')
 
@@ -110,6 +117,10 @@ class ParticleFiler(Node):
         self.MOTION_DISPERSION_X     = self.get_parameter('motion_dispersion_x').value
         self.MOTION_DISPERSION_Y     = self.get_parameter('motion_dispersion_y').value
         self.MOTION_DISPERSION_THETA = self.get_parameter('motion_dispersion_theta').value
+        self.MOTION_DISPERSION_X_K     = float(self.get_parameter('motion_dispersion_x_per_m').value)
+        self.MOTION_DISPERSION_Y_K     = float(self.get_parameter('motion_dispersion_y_per_m').value)
+        self.MOTION_DISPERSION_THETA_K = float(self.get_parameter('motion_dispersion_theta_per_rad').value)
+        self.LOG_SENSOR_MODEL = bool(self.get_parameter('log_sensor_model').value)
         
         # various data containers used in the MCL algorithm
         self.MAX_RANGE_PX = None
@@ -286,7 +297,9 @@ class ParticleFiler(Node):
         if self.pose_pub.get_subscription_count() > 0 and isinstance(self.inferred_pose, np.ndarray):
             # Publish the inferred pose for visualization
             ps = PoseStamped()
-            ps.header.stamp = self.get_clock().now().to_msg()
+            # 이 추정에 쓴 odom의 시각을 찍는다 (발행 시각을 찍으면 계산 지연만큼 실제보다 늦은 시각이 되어,
+            # 받는 쪽이 지연을 보상하거나 LiDAR와 시각을 맞출 수 없다)
+            ps.header.stamp = self.last_stamp if self.last_stamp is not None else self.get_clock().now().to_msg()
             ps.header.frame_id = 'map'
             ps.pose.position.x = self.inferred_pose[0]
             ps.pose.position.y = self.inferred_pose[1]
@@ -371,7 +384,9 @@ class ParticleFiler(Node):
             delta = np.array([position - self.last_pose[0:2]]).transpose()
             local_delta = (rot*delta).transpose()
             
-            self.odometry_data = np.array([local_delta[0,0], local_delta[0,1], orientation - self.last_pose[2]])
+            # 회전량을 [-pi, pi]로 감싼다 (자세가 +-pi 경계를 넘을 때 2pi가 들어오지 않게)
+            dtheta = float(np.arctan2(np.sin(orientation - self.last_pose[2]), np.cos(orientation - self.last_pose[2])))
+            self.odometry_data = np.array([local_delta[0,0], local_delta[0,1], dtheta])
             self.last_pose = pose
             self.last_stamp = msg.header.stamp
             self.odom_initialized = True
@@ -488,6 +503,8 @@ class ParticleFiler(Node):
             # normalize
             self.sensor_model_table[:,int(d)] /= norm
 
+        self.log_sensor_model_table = np.log(np.maximum(self.sensor_model_table, 1e-300))
+
         # upload the sensor model to RangeLib for ultra fast resolution
         if self.RANGELIB_VAR > 0:
             self.range_method.set_sensor_model(self.sensor_model_table)
@@ -515,9 +532,15 @@ class ParticleFiler(Node):
         self.local_deltas[:,2] = action[2]
 
         proposal_dist[:,:] += self.local_deltas
-        proposal_dist[:,0] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_X,size=self.MAX_PARTICLES)
-        proposal_dist[:,1] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_Y,size=self.MAX_PARTICLES)
-        proposal_dist[:,2] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_THETA,size=self.MAX_PARTICLES)
+        # 고정 분산만 쓰면 갱신 주기가 느려질수록(= 한 번에 많이 움직일수록) 이동 거리 대비 분산이 부족해
+        # 고속에서 입자가 실제 위치를 놓친다. 이동량에 비례하는 분산을 더한다.
+        dist = float(np.hypot(action[0], action[1]))
+        sx = self.MOTION_DISPERSION_X + self.MOTION_DISPERSION_X_K * dist
+        sy = self.MOTION_DISPERSION_Y + self.MOTION_DISPERSION_Y_K * dist
+        st = self.MOTION_DISPERSION_THETA + self.MOTION_DISPERSION_THETA_K * abs(float(action[2]))
+        proposal_dist[:,0] += np.random.normal(loc=0.0,scale=sx,size=self.MAX_PARTICLES)
+        proposal_dist[:,1] += np.random.normal(loc=0.0,scale=sy,size=self.MAX_PARTICLES)
+        proposal_dist[:,2] += np.random.normal(loc=0.0,scale=st,size=self.MAX_PARTICLES)
 
     def sensor_model(self, proposal_dist, obs, weights):
         '''
@@ -561,6 +584,15 @@ class ParticleFiler(Node):
             self.queries[:,:] = proposal_dist[:,:]
             self.range_method.calc_range_repeat_angles_eval_sensor_model(self.queries, self.downsampled_angles, obs, self.weights)
             np.power(self.weights, self.INV_SQUASH_FACTOR, self.weights)
+        elif self.RANGELIB_VAR == VAR_REPEAT_ANGLES_EVAL_SENSOR and self.LOG_SENSOR_MODEL:
+            # 로그 영역 센서 모델: 빔별 log 확률을 더하고 최댓값을 빼서 exp (squash 포함)
+            self.queries[:,:] = proposal_dist[:,:]
+            self.range_method.calc_range_repeat_angles(self.queries, self.downsampled_angles, self.ranges)
+            res = float(self.map_info.resolution)
+            ri = np.minimum(np.rint(obs / res), self.MAX_RANGE_PX).astype(np.intp)
+            di = np.minimum(np.rint(self.ranges / res), self.MAX_RANGE_PX).astype(np.intp).reshape(self.MAX_PARTICLES, num_rays)
+            lw = self.log_sensor_model_table[ri[None, :], di].sum(axis=1) * self.INV_SQUASH_FACTOR
+            np.exp(lw - lw.max(), out=self.weights)
         elif self.RANGELIB_VAR == VAR_REPEAT_ANGLES_EVAL_SENSOR:
             if self.SHOW_FINE_TIMING:
                 t_start = time.time()

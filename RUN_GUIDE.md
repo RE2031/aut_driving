@@ -50,11 +50,15 @@ source install/setup.bash
 가장 먼저 실행한다. RViz 창이 뜨고 차량과 `berlin` 맵이 보이면 다음 단계로 넘어간다.
 
 ```bash
-ros2 launch stack_master base_system_launch.xml map_name:=berlin pose_source:=gt
+ros2 launch stack_master base_system_launch.xml map_name:=berlin pose_source:=pf
 ```
 
 - `map_name:=berlin`: 사용할 맵
-- `pose_source:=gt`: 시뮬레이터의 실제 위치를 사용한다. TSPC는 이 설정으로 시험했다.
+- `pose_source:=pf`: 파티클 필터(pf)가 추정한 위치로 주행한다. 평가에서는 주행 중 시뮬레이터의 실제 위치(GT)를 쓰면 감점이므로 이 설정을 쓴다.
+  - 제어기 디버깅용으로 `pose_source:=gt`를 쓸 수 있다. 이때는 pf 지연 보상이 꺼진다.
+- **RViz가 뜨면 상단의 `2D Pose Estimate`로 차가 있는 출발 위치와 방향을 찍는다.**
+  pf는 시작 위치를 모르는 상태(맵 전체에 입자를 뿌린 상태)로 시작하기 때문에, 찍지 않으면 위치가 틀어져 차가 출발하지 않는다.
+  RViz의 pf 입자가 차 주변에 모이는지 확인한 뒤 터미널 2로 넘어간다.
 
 ### 터미널 2: TSPC 컨트롤러
 
@@ -84,7 +88,7 @@ ros2 launch race_manager race_manager_launch.xml map_name:=berlin seed:=2026 num
 
 | 순서 | 터미널 | 역할 | 명령 |
 | --- | --- | --- | --- |
-| 1 | 터미널 1 | 시뮬레이터, 기본 시스템 | `ros2 launch stack_master base_system_launch.xml map_name:=berlin pose_source:=gt` |
+| 1 | 터미널 1 | 시뮬레이터, 기본 시스템 (RViz에서 `2D Pose Estimate`로 출발 위치 지정) | `ros2 launch stack_master base_system_launch.xml map_name:=berlin pose_source:=pf` |
 | 2 | 터미널 2 | TSPC 컨트롤러 (고속 설정) | `ros2 launch tspc_controller tspc.launch.py params:=tspc_params_fast.yaml` |
 | 3 | 터미널 3 | 장애물, 랩 타임 (선택) | `ros2 launch race_manager race_manager_launch.xml map_name:=berlin seed:=2026 num_obstacles:=2 plot:=true` |
 
@@ -98,5 +102,6 @@ ros2 launch race_manager race_manager_launch.xml map_name:=berlin seed:=2026 num
 
 - `tspc_params_fast.yaml`은 실험용 고속 설정이다. 시뮬레이션에서 장애물 2개를 두고 주행했을 때 일부 경우에 충돌이 발생했다.
   안정적으로 주행하려면 터미널 2에서 `params:=...` 부분을 빼고 기본 설정(`tspc_params.yaml`)으로 실행한다.
-- `pose_source:=pf`(파티클 필터)로는 아직 튜닝하지 않았으므로 `gt`로 실행한다.
+- pf 위치 추정 개선 내용은 `dev_notes/2026-12-03_pf_위치추정_지연과_발산.md`에 정리했다.
+- 랩 타임은 채점기가 벽시계로 잰다. 시뮬레이터가 실시간보다 느리게 도는 PC에서는 같은 코드라도 랩 타임이 길게 나온다 (위 노트 참고).
 - 실제 차량에서는 아직 시험하지 않았다.

@@ -26,6 +26,8 @@
       output="screen">
     <param name="use_sim_time" value="true"/>
     <param name="pose_topic" value="$(var pose_topic)"/>
+    <!-- pf 위치의 계산 지연을 EKF 이동량으로 보상 (gt일 때는 끔) -->
+    <param name="latency_compensation" value="$(eval '&quot;$(var pose_source)&quot; == &quot;pf&quot;')"/>
   </node>  
  
 

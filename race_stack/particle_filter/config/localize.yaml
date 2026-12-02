@@ -27,6 +27,15 @@ particle_filter:
     motion_dispersion_x: 0.02
     motion_dispersion_y: 0.01
     motion_dispersion_theta: 0.10
+    # 이동량 비례 분산: 갱신 한 번에 움직인 거리 [m] x 계수를 위 분산에 더한다 (0 = 사용 안 함).
+    # 1) pf 갱신(약 33 ms)이 odom(약 50 Hz)을 못 따라가 한 번에 많이 움직이면 고정 분산만으로는 입자가 차를 놓친다.
+    # 2) odom 이동량 자체가 틀릴 수 있다 (시뮬레이터가 느리면 타임스탬프 간격이 실제보다 커져 EKF 적분이 부풀고,
+    #    평가 때는 odom/IMU 노이즈도 있다). 이동량을 덜 믿고 LiDAR 매칭에 더 기대도록 계수를 크게 둔다.
+    motion_dispersion_x_per_m: 0.5
+    motion_dispersion_y_per_m: 0.4
+    motion_dispersion_theta_per_rad: 0.5
+    # 센서 모델 로그 영역 계산 (가중치 언더플로 -> 균등 리셋 -> 위치 상실 방지)
+    log_sensor_model: true
     # sensor model variant, variant 2 good for rmgpu, 3 doesn't work for rmgpu
     rangelib_variant: 2
 
