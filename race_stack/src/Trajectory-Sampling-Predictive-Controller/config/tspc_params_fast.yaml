@@ -166,3 +166,10 @@ tspc_node:
     speed_dec_max: 7.0
     avoid_tracker: pp
     recovery_enable: true
+    # 통과 폭이 이 값 [m]보다 좁은 쪽은 같은 자리에 넓은 쪽이 있으면 피한다 (0 = 사용 안 함).
+    # 헤어핀 장애물(s=24.59)을 0.38 m 안쪽 틈으로 피하다 벽에 부딪히는 문제 대응. 0.41 = 장애물 생성기의 통과 폭 기준.
+    avoid_prefer_gap_width: 0.41
+    # 모든 후보가 collision_radius 안에 들면, 차체 반폭 + safety_creep_margin 기준으로 다시 골라
+    # 이 속도 [m/s]로 천천히 진행한다 (0 = 사용 안 함, 기존처럼 정지). 장애물 옆에 붙어 영원히 멈추는 교착 방지.
+    safety_creep_speed: 0.5
+    safety_creep_margin: 0.01

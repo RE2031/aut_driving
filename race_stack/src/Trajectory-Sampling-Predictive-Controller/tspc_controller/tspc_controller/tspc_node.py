@@ -263,6 +263,10 @@ class MPCNode(Node):
         self.s_margin = float(gp("avoid_longitudinal_margin"))
         self.collision_radius = self.veh_half + float(gp("collision_margin"))
         self.safety_min_speed = float(gp("safety_min_rollout_speed"))
+        # 모든 후보가 collision_radius 에 걸릴 때 차체 반폭 + creep_margin 기준으로 다시 골라 저속 진행 (0 = 끔)
+        self.creep_speed = float(gp("safety_creep_speed"))
+        self.creep_radius = self.veh_half + float(gp("safety_creep_margin"))
+        self.safety_creeping = False
         # "path": 계획 경로를 먼저 검사하고 막혔을 때만 fan 후보 사용 / "fan": 항상 상수 조향 후보 검사
         self.safety_mode = str(gp("safety_mode")).lower()
         self.safety_check_t = float(gp("safety_check_time"))
@@ -497,7 +501,13 @@ class MPCNode(Node):
         if self.mode != STOP:
             v_target = max(v_target, self.prev_speed_cmd - self.cmd_decel * dt_cmd)
         speed_cmd = v_target
-        if self.mode == STOP:
+        if self.safety_creeping and self.mode != STOP:
+            # 완화 기준으로 고른 후보: creep 속도 이하에서만 진행 (그보다 빠르면 먼저 감속)
+            speed_cmd = min(speed_cmd, self.creep_speed) if self.current_speed <= self.creep_speed + 0.2 else 0.0
+            if not self.all_candidates_blocked:
+                self.get_logger().warn("All trajectories inside collision_radius; creeping with body-clearance check.")
+            self.all_candidates_blocked = True
+        elif self.mode == STOP:
             steer_cmd = self.path_steer
             speed_cmd = 0.0
         elif not path_clear:
@@ -508,7 +518,7 @@ class MPCNode(Node):
                 self.get_logger().error(
                     "All sampled trajectories are in collision; stopping until a clear path is available.")
             self.all_candidates_blocked = True
-        else:
+        elif not self.safety_creeping:
             self.all_candidates_blocked = False
 
         # 조향 저역통과 + 변화율 제한
@@ -1296,6 +1306,7 @@ class MPCNode(Node):
         y_global = self.current_y + sin_y * x_local + cos_y * y_local
 
         collision = False
+        dmin = math.inf
         pts = self.lidar_local
         if pts.shape[0] > 0:
             front = pts[:, 0] > -0.1
@@ -1323,7 +1334,7 @@ class MPCNode(Node):
                 + 1.0 * (steer_const - self.prev_steer) ** 2)
         if collision:
             cost += 1e6
-        return collision, cost
+        return collision, cost, dmin
 
     def run_candidate_mpc(self, vehicle_state, path, v_target):
         """
@@ -1331,6 +1342,7 @@ class MPCNode(Node):
         충돌하면 충돌하지 않는 후보 중 비용이 가장 작은 것을 고른다.
         """
         self.fan_checks += 1
+        self.safety_creeping = False
         if self.safety_mode == "path" and not self.path_collides(path):
             # 계획 경로가 정지거리 안에서 안전하면 경로 추종 조향을 그대로 쓴다
             return float(self.path_steer), [], -1, True
@@ -1338,11 +1350,12 @@ class MPCNode(Node):
         global_paths = []
         costs = []
         collisions = []
+        dmins = []
         cos_y = math.cos(self.current_yaw)
         sin_y = math.sin(self.current_yaw)
         for steer_const in steering_candidates:
             x_l, y_l, yaw_l, v_l = self.simulate_candidate(steer_const, v_target)
-            collision, cost = self.check_collision_and_cost(x_l, y_l, steer_const, path)
+            collision, cost, dmin = self.check_collision_and_cost(x_l, y_l, steer_const, path)
             path_global = np.zeros((4, self.settings.horizon + 1))
             path_global[0, :] = self.current_x + cos_y * x_l - sin_y * y_l
             path_global[1, :] = self.current_y + sin_y * x_l + cos_y * y_l
@@ -1351,11 +1364,21 @@ class MPCNode(Node):
             global_paths.append(path_global)
             costs.append(cost)
             collisions.append(collision)
+            dmins.append(dmin)
 
         if not collisions[0]:
             return float(steering_candidates[0]), global_paths, 0, True
         self.fan_overrides += 1
         best_idx = int(np.argmin(costs))
+        if collisions[best_idx] and self.creep_speed > 0.0:
+            # 교착 방지: 차가 이미 장애물 옆에 collision_radius 보다 가깝게 붙어 있으면 어떤 후보도 통과하지 못해
+            # 영원히 멈춘다. 실제 차체(반폭 + creep_margin)에 닿지 않는 후보 중 비용이 가장 작은 것으로 저속 진행.
+            ok = np.array(dmins) >= self.creep_radius
+            if np.any(ok):
+                c = np.where(ok, np.array(costs) - 1e6, np.inf)
+                best_idx = int(np.argmin(c))
+                self.safety_creeping = True
+                return float(steering_candidates[best_idx]), global_paths, best_idx, True
         return float(steering_candidates[best_idx]), global_paths, best_idx, not collisions[best_idx]
 
     # -----------------------------------------------------------
@@ -1417,6 +1440,8 @@ class MPCNode(Node):
         dp("obstacle_fan_half_angle_deg", 20.0)
         dp("collision_margin", 0.03)
         dp("safety_min_rollout_speed", 0.3)
+        dp("safety_creep_speed", 0.0)
+        dp("safety_creep_margin", 0.01)
         dp("safety_mode", "fan")
         dp("safety_check_time", 0.4)
         dp("safety_check_brake_distance", True)
