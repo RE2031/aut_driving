@@ -214,6 +214,11 @@ python3 offline_eval.py ../tspc_controller/tspc_controller/tspc_node.py ../confi
 
 The tools locate `race_stack` relative to their checkout. Set `FORZA_RACE_STACK` to use a different workspace. Pass `--results-jsonl <path>` to `race_eval.py` to save one record per seed, including the pose and measured speed immediately before a collision and time spent in each controller mode for each completed lap. Add `--progress` to print those timings as laps finish.
 
+Add `--laps 10 --require-completion` when comparing candidates against a ten-lap
+goal. The command returns status 1 if a seed fails to complete all ten laps,
+and the JSONL marks each seed with `completed_requested_laps`. Partial lap times
+are still available for diagnosis.
+
 ## Author
 
 The original TSPC controller was developed by:

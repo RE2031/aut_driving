@@ -205,26 +205,35 @@ def main():
     ap.add_argument('--cmd-delay', type=int, default=0, help='명령 지연 (20 ms 제어 주기)')
     ap.add_argument('--live', action='store_true', help='scan 100 Hz + 타임스탬프 (실제 스택과 같은 비동기 조건)')
     ap.add_argument('--progress', action='store_true', help='Print controller mode times after each lap.')
+    ap.add_argument('--require-completion', action='store_true',
+                    help='Exit with status 1 if any seed crashes or times out before completing the requested laps.')
     ap.add_argument('--results-jsonl', type=Path, help='Write and flush one JSON record per completed seed.')
     a = ap.parse_args()
-    rclpy.init(args=['--ros-args', '-r', '__node:=tspc_node', '--params-file', a.params,
-                     '-p', f'map_dir:={h.MAP_DIR}', '-p', 'map_name:=berlin']
-               + sum((['-p', kv] for kv in a.set), []))
-    mod = h.load_node_module(a.node_py)
-    track = h.Track(f'{h.MAP_DIR}/global_waypoints.json')
-    rm = yaml.safe_load(open(h.RM_PARAMS))
+    if a.laps < 1:
+        ap.error('--laps must be positive')
     if a.no_obs:
         seeds = [None]
     else:
         lo, hi = (int(x) for x in a.seeds.split('-')) if '-' in a.seeds else (int(a.seeds),) * 2
+        if hi < lo:
+            ap.error('--seeds must be an ascending range')
         seeds = list(range(lo, hi + 1))
+    rclpy.init(args=['--ros-args', '-r', '__node:=tspc_node', '--params-file', a.params,
+                     '-p', f'map_dir:={h.MAP_DIR}', '-p', 'map_name:=berlin']
+               + sum((['-p', kv] for kv in a.set), []))
+    all_completed = True
     try:
+        mod = h.load_node_module(a.node_py)
+        track = h.Track(f'{h.MAP_DIR}/global_waypoints.json')
+        rm = yaml.safe_load(open(h.RM_PARAMS))
         output = a.results_jsonl.open('w', encoding='utf-8') if a.results_jsonl else nullcontext()
         with output as records:
             for seed in seeds:
                 sp = None if seed is None else Spawner(track, seed, rm, a.nobs)
                 r = run(mod, sp, a.laps, a.tmax, a.verbose, a.obs_delay, a.cmd_delay, a.live,
                         progress_label=f'seed={seed}' if a.progress else None)
+                completed = r['result'] == 'done' and len(r['laps']) == a.laps
+                all_completed = all_completed and completed
                 flying = r['laps'][1:]
                 best = min(flying) if flying else None
                 print(f"seed={seed} {r['result']} laps={r['laps']} best_flying="
@@ -232,13 +241,15 @@ def main():
                       f"s_jumps={r['jumps']} stop_time={r['stop']} stops(t,dur,s)={r['stops']}", flush=True)
                 if records is not None:
                     record = dict(r, seed=seed, best_flying=best, requested_laps=a.laps,
+                                  completed_requested_laps=completed,
                                   obstacles=0 if a.no_obs else a.nobs, t_max=a.tmax,
                                   obs_delay_steps=a.obs_delay, cmd_delay_steps=a.cmd_delay,
                                   asynchronous_scan=a.live, overrides=a.set)
                     print(json.dumps(record, allow_nan=False), file=records, flush=True)
     finally:
         rclpy.shutdown()
+    return 1 if a.require_completion and not all_completed else 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
