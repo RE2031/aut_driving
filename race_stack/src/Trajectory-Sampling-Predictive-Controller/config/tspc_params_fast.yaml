@@ -170,6 +170,15 @@ tspc_node:
     # 3.5 는 스위퍼 벽 충돌로 88%. (이전: tight 1.0 -> 2.0, 2026-12-01 개발 노트 avoid_speed)
     avoid_speed: 3.0
     avoid_tight_speed: 3.0
+    # 레이스라인(회피 중에는 활성 경로)을 막지 않는 장애물은 회피 모드 진입과 접근 감속에서 뺀다 (2026-12-03, 개발 노트 obstacle_ignore).
+    # 점들을 장애물 덩어리로 묶고, (가장 먼 점의 횡거리 - 외접원 지름) >= 차 반폭 + margin 이면 '안 막음'.
+    # 정육면체 0.30 m 의 외접원 지름 0.424 m. DP 계획과 후보 궤적 안전층은 모든 점을 그대로 본다.
+    # 오프라인 seed 100개 x 장애물 1/3/5: 완주 93.3% -> 93.7% (짝 비교 6 vs 7, p=1.0), 베스트 랩 0.14/0.20/0.54 s 단축.
+    # margin 0.1 은 완주 77% (p<0.001), 0.2 는 89% (50 seed) 로 낮아서 0.3.
+    obstacle_ignore_enable: true
+    obstacle_diameter: 0.424
+    obstacle_ignore_margin: 0.3
+    obstacle_cluster_link: 0.35
     obstacle_detect_distance: 8.0
     clearance_speed_gain: 0.0
     plan_consistency_decay: 100.0

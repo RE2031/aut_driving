@@ -337,6 +337,10 @@ class MPCNode(Node):
         self.prev_decay = max(float(gp("plan_consistency_decay")), 0.1)
         self.clear_speed_gain = float(gp("clearance_speed_gain"))
         self.follow_clearance = float(gp("follow_ignore_clearance"))
+        self.obs_ignore = bool(gp("obstacle_ignore_enable"))
+        self.obs_diameter = float(gp("obstacle_diameter"))
+        self.obs_ignore_margin = float(gp("obstacle_ignore_margin"))
+        self.obs_cluster_link = float(gp("obstacle_cluster_link"))
         self.avoid_curve_ay = float(gp("avoid_curve_lat_accel"))
         hg = float(gp("clearance_speed_gain_hard"))
         self.clear_speed_gain_hard = self.clear_speed_gain if hg < 0.0 else hg
@@ -621,7 +625,11 @@ class MPCNode(Node):
         elif self.mode == AVOID:
             # 회피 속도 상한은 가장 가까운 앞쪽 장애물까지 거리에 맞춘 감속 곡선으로 적용 (급제동 방지)
             # 앞쪽(차 옆 포함) 장애물까지 거리. 이미 지나쳤으면 감속하지 않는다 (복귀 구간은 곡률 한계만 적용)
-            ahead = obs['s'][obs['s'] > -0.5 * self.settings.veh_length] if obs['s'].size else obs['s']
+            sel = obs['s'] > -0.5 * self.settings.veh_length
+            if self.obs_ignore and obs['s'].size:
+                # 접근 감속은 실제 주행 경로(활성 경로 오프셋)를 막을 수 있는 장애물까지만 적용
+                sel &= self.blocking_points(obs, np.interp(obs['s'], win['s'], off))
+            ahead = obs['s'][sel] if obs['s'].size else obs['s']
             if ahead.size:
                 gap = max(float(np.min(ahead)) - 0.5 * self.settings.veh_length, 0.0)
             else:
@@ -1083,6 +1091,41 @@ class MPCNode(Node):
         s = self.ahead_of(arr[:, 0], win['s_ego_g'])
         return {'s': s, 'd': arr[:, 1]}
 
+    def blocking_points(self, obs, d_ref):
+        """장애물 점마다, 그 점이 속한 장애물이 기준선(d_ref, 레이스라인이면 0)을 따라가는 차에 닿을 수 있는지.
+
+        점들을 obstacle_cluster_link 이내로 이어진 덩어리(장애물 하나)로 묶는다. 장애물은 크기가 정해진
+        정육면체라 외접원 지름 D(obstacle_diameter) 안에 들어간다. 보이는 점은 모두 표면에 있으므로
+        중심은 각 점에서 D/2 이내이고, 몸체에서 기준선에 가장 가까운 곳은
+            (가장 먼 점의 기준선 거리) - D
+        보다 가까울 수 없다 (회전 각도와 무관한 하한). 모든 점이 기준선 한쪽에 있고 이 하한이
+        차 반폭 + obstacle_ignore_margin 이상이면 '안 막음'(False). 덩어리가 정육면체 하나보다 크면
+        판정하지 않고 막는 것으로 본다. 기능이 꺼져 있으면 전부 True.
+        """
+        n = obs['s'].size
+        if n == 0 or not self.obs_ignore:
+            return np.ones(n, dtype=bool)
+        s, d = obs['s'], obs['d']
+        e = d - d_ref
+        link = self.obs_cluster_link
+        close = (np.abs(s[:, None] - s[None, :]) <= link) & (np.abs(d[:, None] - d[None, :]) <= link)
+        lab = np.arange(n)
+        for _ in range(n):                       # 연결 요소: 이웃 중 가장 작은 번호로 수렴
+            new = np.min(np.where(close, lab[None, :], n), axis=1)
+            if np.array_equal(new, lab):
+                break
+            lab = new
+        block = np.ones(n, dtype=bool)
+        need = self.veh_half + self.obs_ignore_margin
+        for c in np.unique(lab):
+            m = lab == c
+            if max(np.ptp(s[m]), np.ptp(d[m])) > self.obs_diameter + link:
+                continue
+            em = e[m]
+            if (np.all(em > 0.0) or np.all(em < 0.0)) and np.max(np.abs(em)) - self.obs_diameter >= need:
+                block[m] = False
+        return block
+
     # -----------------------------------------------------------
     # DP lateral planner
     # -----------------------------------------------------------
@@ -1101,6 +1144,10 @@ class MPCNode(Node):
         if relevant and self.mode == FOLLOW and self.follow_clearance > 0.0:
             # 레이스라인에서 충분히 떨어진 장애물은 무시하고 레이스라인 속도 그대로 지나간다
             relevant = bool(np.any(in_range & (np.abs(obs['d']) < self.veh_half + self.follow_clearance)))
+        if relevant and self.obs_ignore:
+            # 레이스라인을 막지 않는 장애물(지름 기준)만 있으면 회피 모드로 들어가지 않는다.
+            # 회피 중이면 레이스라인 복귀 조건으로 이어진다. DP 계획 자체는 모든 점을 그대로 본다.
+            relevant = bool(np.any(in_range & self.blocking_points(obs, 0.0)))
         if not relevant and self.mode != STOP and (self.mode == FOLLOW or (abs(d_ego) <= self.rejoin_tol
                                      and abs(win['psi_err']) <= self.rejoin_heading_tol)):
             # 장애물이 없으면 레이스라인 추종. (FOLLOW 중의 작은 추종 오차는 Pure Pursuit 가 처리하고,
@@ -1801,6 +1848,10 @@ class MPCNode(Node):
         dp("plan_consistency_decay", 100.0)
         dp("clearance_speed_gain", 0.0)
         dp("follow_ignore_clearance", 0.0)
+        dp("obstacle_ignore_enable", False)
+        dp("obstacle_diameter", 0.424)
+        dp("obstacle_ignore_margin", 0.2)
+        dp("obstacle_cluster_link", 0.35)
         dp("avoid_curve_lat_accel", 0.0)
         dp("clearance_speed_gain_hard", -1.0)
         dp("plan_stop_after_infeasible", 2)
