@@ -2,6 +2,11 @@
   <arg name="map_path" default="" />
   <arg name="map_name" default="" />
   <arg name="pose_source" default="pf" />   <!-- pf | gt: which pose the car drives on -->
+  <!-- pf heading 보완 필터 시간상수 [s] (0 = 끔). pf 조건에서만 쓰인다 (지연 보상 안에서 동작) -->
+  <arg name="heading_filter_tau" default="0.5" />
+  <!-- 지연 보상에서 EKF 한 단계 이동량을 이 시간 [s] 어치로 제한 (0 = 끔). 시뮬레이터 처리 지연으로 stamp 간격이
+       벌어질 때 보상 위치가 1 m 가까이 튀는 것을 막는다 -->
+  <arg name="ekf_step_dt_max" default="0.03" />
   <let name="pose_topic" value="$(eval '&quot;/car_state/pose_GT&quot; if &quot;$(var pose_source)&quot; == &quot;gt&quot; else &quot;/pf/viz/inferred_pose&quot;')" />
 
   <!-- 1. EKF 필터 노드(state_estimation/ekf_launch.py) -->
@@ -28,6 +33,9 @@
     <param name="pose_topic" value="$(var pose_topic)"/>
     <!-- pf 위치의 계산 지연을 EKF 이동량으로 보상 (gt일 때는 끔) -->
     <param name="latency_compensation" value="$(eval '&quot;$(var pose_source)&quot; == &quot;pf&quot;')"/>
+    <!-- pf heading 잡음(p95 약 2.3°)을 EKF 회전량으로 평활: 먼 벽 점이 유령 장애물이 되는 것을 막는다 -->
+    <param name="heading_filter_tau" value="$(var heading_filter_tau)"/>
+    <param name="ekf_step_dt_max" value="$(var ekf_step_dt_max)"/>
   </node>  
  
 

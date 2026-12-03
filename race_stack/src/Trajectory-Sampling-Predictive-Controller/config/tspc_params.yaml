@@ -77,6 +77,9 @@ tspc_node:
     # 또한 DP 경로가 맵의 실제 벽에 너무 붙지 않게 경계로도 사용합니다.
     use_map_wall_filter: true
     map_wall_margin: 0.12
+    # 위 여유에 LiDAR 거리 1 m당 더하는 여유 [m/m]. pf heading 오차로 먼 벽 점이 트랙 안으로 밀려 들어와
+    # 유령 장애물이 되는 것을 막는다 (0 = 고정 여유)
+    map_wall_margin_per_m: 0.02
 
     # ===== DP 회피 경로 계획 =====
     # 장애물 여유: 차체 가장자리 ~ 장애물 점

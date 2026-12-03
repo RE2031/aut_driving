@@ -1,6 +1,7 @@
 from __future__ import annotations
 import rclpy
 from rclpy.node import Node
+from rcl_interfaces.msg import ParameterDescriptor
 
 from f110_msgs.msg import WpntArray
 from geometry_msgs.msg import PoseStamped
@@ -28,6 +29,27 @@ class FrenetOdomRepublisher(Node):
         self.comp = bool(self.get_parameter('latency_compensation').value)
         self.comp_max = float(self.get_parameter('latency_compensation_max').value)
         self.ekf_hist = deque(maxlen=200)   # (stamp, x, y, yaw)
+        # heading 보완 필터 (latency_compensation 일 때만, 0 = 끔): EKF 회전량을 적분하고 pf heading 쪽으로
+        # 시간상수 tau [s] 로 천천히 당긴다. pf heading 은 갱신마다 수 도씩 흔들려(p95 약 2.3°) 먼 벽 LiDAR 점이
+        # 맵 벽 필터를 벗어나 유령 장애물이 된다. EKF 회전량은 짧은 시간에는 매우 정확하다(0.1 s 당 p95 약 0.1°).
+        # launch 에서 '0' 처럼 정수로 넘어와도 노드가 죽지 않게 타입을 고정하지 않는다
+        dyn = ParameterDescriptor(dynamic_typing=True)
+        self.declare_parameter('heading_filter_tau', 0.0, dyn)
+        # pf 와 융합값 차이가 이보다 크면(재초기화, /initialpose 등) 필터를 pf 값으로 바로 맞춘다 [rad]
+        self.declare_parameter('heading_filter_reset', 0.35, dyn)
+        self.yaw_tau = float(self.get_parameter('heading_filter_tau').value)
+        self.yaw_reset = float(self.get_parameter('heading_filter_reset').value)
+        self.yaw_f = None          # 융합 heading (마지막 EKF 메시지 시각 기준)
+        self.yaw_f_ekf = None      # 그때의 EKF yaw (다음 메시지에서 회전량 계산용)
+        self.yaw_pf_stamp = None   # 마지막으로 반영한 pf 위치의 stamp
+        # EKF 한 단계 이동량을 이 시간 [s] 어치로 제한 (0 = 제한 없음). 시뮬레이터 stamp 는 벽시계라, 처리가
+        # 밀려 메시지 간격이 100-200 ms 로 벌어져도 물리는 약 30 ms(최대 약 50 ms)만 진행한다. 그런데 EKF 는
+        # 속도 x stamp 간격으로 적분하므로 이동량이 부풀어, 보상한 위치가 한순간 1 m 가까이 앞으로 튄다
+        # (그 한 번으로 안전층이 벽을 장애물로 보고 고속에서 급정지 -> 회피 -> 벽 충돌).
+        self.declare_parameter('ekf_step_dt_max', 0.0, dyn)
+        self.step_dt_max = float(self.get_parameter('ekf_step_dt_max').value)
+        self.ekf_raw_prev = None   # 직전 EKF 원래 자세 (stamp, x, y, yaw)
+        self.ekf_track = None      # 단계 이동량을 제한해 적분한 궤적의 현재 자세 (x, y, yaw)
 
         # ----------------- General parameters -----------------
         self.has_global_trajectory = False
@@ -86,10 +108,13 @@ class FrenetOdomRepublisher(Node):
         """pf 위치를 EKF 메시지 시각까지 EKF 이동량으로 앞당긴다. 보상할 수 없으면 원래 위치를 그대로 쓴다."""
         q = odom_msg.pose.pose.orientation
         t_now = self._t(odom_msg.header.stamp)
-        e_now = (t_now, odom_msg.pose.pose.position.x, odom_msg.pose.pose.position.y,
-                 euler_from_quaternion([q.x, q.y, q.z, q.w])[2])
+        e_now = self.limited_ekf_pose(t_now, odom_msg.pose.pose.position.x, odom_msg.pose.pose.position.y,
+                                      euler_from_quaternion([q.x, q.y, q.z, q.w])[2])
         if not self.ekf_hist or t_now > self.ekf_hist[-1][0]:
             self.ekf_hist.append(e_now)
+            if self.yaw_f is not None:
+                self.yaw_f = self._wrap(self.yaw_f + self._wrap(e_now[3] - self.yaw_f_ekf))
+                self.yaw_f_ekf = e_now[3]
         t_pf = self._t(pose_msg.header.stamp)
         dt = t_now - t_pf
         if dt <= 0.0 or dt > self.comp_max or self.ekf_hist[0][0] > t_pf:
@@ -106,6 +131,8 @@ class FrenetOdomRepublisher(Node):
         gx, gy = e_now[1] - ex, e_now[2] - ey
         lx, ly = c * gx + s_ * gy, -s_ * gx + c * gy
         dyaw = math.atan2(math.sin(e_now[3] - eyaw), math.cos(e_now[3] - eyaw))
+        if self.yaw_tau > 0.0:
+            theta = self.filter_heading(theta, t_pf, dyaw, e_now[3])
         c, s_ = math.cos(theta), math.sin(theta)
         out = PoseStamped()
         out.header.frame_id = pose_msg.header.frame_id
@@ -116,6 +143,60 @@ class FrenetOdomRepublisher(Node):
         out.pose.orientation.z = math.sin(yaw / 2.0)
         out.pose.orientation.w = math.cos(yaw / 2.0)
         return out
+
+    @staticmethod
+    def _wrap(a):
+        return math.atan2(math.sin(a), math.cos(a))
+
+    def limited_ekf_pose(self, t, x, y, yaw):
+        """
+        보상에 쓸 EKF 자세 (stamp, x, y, yaw). ekf_step_dt_max > 0 이면 직전 메시지 이후 이동량(차체 좌표)을
+        min(1, step_dt_max / stamp 간격) 배로 줄여 적분한 궤적을 돌려준다(회전량은 그대로). 꺼져 있으면 EKF 자세 그대로.
+        """
+        if self.step_dt_max <= 0.0:
+            return (t, x, y, yaw)
+        prev = self.ekf_raw_prev
+        if prev is None or self.ekf_track is None:
+            self.ekf_raw_prev = (t, x, y, yaw)
+            self.ekf_track = (x, y, yaw)
+            return (t, x, y, yaw)
+        if t <= prev[0]:
+            return (prev[0],) + self.ekf_track
+        scale = min(1.0, self.step_dt_max / (t - prev[0]))
+        c, s_ = math.cos(prev[3]), math.sin(prev[3])
+        gx, gy = x - prev[1], y - prev[2]
+        lx, ly = scale * (c * gx + s_ * gy), scale * (-s_ * gx + c * gy)
+        # 회전량은 줄이지 않는다: EKF heading 은 간격이 벌어져도 부풀지 않는다(bag 재생에서 줄이면 heading p95 0.6 -> 6°)
+        dyaw = self._wrap(yaw - prev[3])
+        tx, ty, tyaw = self.ekf_track
+        c, s_ = math.cos(tyaw), math.sin(tyaw)
+        self.ekf_track = (tx + c * lx - s_ * ly, ty + s_ * lx + c * ly, self._wrap(tyaw + dyaw))
+        self.ekf_raw_prev = (t, x, y, yaw)
+        return (t,) + self.ekf_track
+
+    def filter_heading(self, theta_pf: float, t_pf: float, dyaw_since_pf: float, ekf_yaw_now: float) -> float:
+        """
+        pf 시각의 융합 heading 을 돌려준다 (이후 회전은 호출한 쪽에서 EKF 회전량으로 더한다).
+        융합값은 EKF 메시지마다 EKF 회전량으로 적분되고, 새 pf 위치가 올 때마다
+        pf 시각 기준 차이의 a = 1 - exp(-dt / tau) 만큼만 pf 쪽으로 보정된다.
+        """
+        if self.yaw_f is None:
+            self.yaw_f = self._wrap(theta_pf + dyaw_since_pf)
+            self.yaw_f_ekf = ekf_yaw_now
+            self.yaw_pf_stamp = t_pf
+            return theta_pf
+        at_pf = self._wrap(self.yaw_f - dyaw_since_pf)   # pf 시각의 융합 heading
+        if self.yaw_pf_stamp is None or t_pf > self.yaw_pf_stamp:
+            err = self._wrap(theta_pf - at_pf)
+            if abs(err) > self.yaw_reset:
+                a = 1.0
+            else:
+                dt_pf = t_pf - self.yaw_pf_stamp if self.yaw_pf_stamp is not None else 0.0
+                a = 1.0 - math.exp(-max(dt_pf, 1e-3) / self.yaw_tau)
+            self.yaw_f = self._wrap(self.yaw_f + a * err)
+            at_pf = self._wrap(at_pf + a * err)
+            self.yaw_pf_stamp = t_pf
+        return at_pf
 
     def odom_callback(self, odom_msg: Odometry):
         # ---------- pose 준비 ----------

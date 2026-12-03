@@ -103,5 +103,7 @@ ros2 launch race_manager race_manager_launch.xml map_name:=berlin seed:=2026 num
 - `tspc_params_fast.yaml`은 실험용 고속 설정이다. 시뮬레이션에서 장애물 2개를 두고 주행했을 때 일부 경우에 충돌이 발생했다.
   안정적으로 주행하려면 터미널 2에서 `params:=...` 부분을 빼고 기본 설정(`tspc_params.yaml`)으로 실행한다.
 - pf 위치 추정 개선 내용은 `dev_notes/2026-12-03_pf_위치추정_지연과_발산.md`에 정리했다.
+- pf heading 보완 필터와 EKF 이동량 제한(유령 장애물, s≈40 급정지 수정)은 `dev_notes/2026-12-03_pf_유령장애물과_위치튐_급정지.md`에 정리했다.
+  `base_system_launch.xml`의 `heading_filter_tau`(0.5), `ekf_step_dt_max`(0.03) 인자로 조정한다 (0 = 끔).
 - 랩 타임은 채점기가 벽시계로 잰다. 시뮬레이터가 실시간보다 느리게 도는 PC에서는 같은 코드라도 랩 타임이 길게 나온다 (위 노트 참고).
 - 실제 차량에서는 아직 시험하지 않았다.

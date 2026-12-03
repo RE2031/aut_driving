@@ -251,6 +251,9 @@ class MPCNode(Node):
         self.mem_time = float(gp("obstacle_memory_time"))
         self.use_map_filter = bool(gp("use_map_wall_filter"))
         self.map_wall_margin = float(gp("map_wall_margin"))
+        # 맵 벽 필터 여유를 LiDAR 거리에 비례해 늘린다 [m/m] (0 = 고정 여유). heading 오차 θ 는 거리 r 의 점을
+        # r·tanθ 만큼 옮기므로, 먼 벽 점이 고정 여유를 벗어나 유령 장애물이 되는 것을 막는다.
+        self.map_wall_margin_per_m = float(gp("map_wall_margin_per_m"))
         self.obs_depth = float(gp("obstacle_assumed_depth"))
 
         # 차체 가장자리 ~ 장애물 점 사이 간격: 최소(hard) / 원하는(soft) 값
@@ -644,7 +647,8 @@ class MPCNode(Node):
             self.map_res = res
             self.map_origin = (float(info['origin'][0]), float(info['origin'][1]))
             self.get_logger().info(
-                f"Map wall filter enabled ({yaml_path}, margin {self.map_wall_margin:.2f} m)")
+                f"Map wall filter enabled ({yaml_path}, margin {self.map_wall_margin:.2f} m "
+                f"+ {self.map_wall_margin_per_m:.3f} m per m of range)")
         except Exception as exc:  # noqa: BLE001 - 맵이 없어도 노드는 동작해야 한다
             self.wall_dist = None
             self.get_logger().warn(f"Map wall filter disabled: {exc}")
@@ -659,11 +663,14 @@ class MPCNode(Node):
         dist[inside] = self.wall_dist[row[inside], col[inside]]
         return dist
 
-    def near_map_wall(self, P):
-        """전역 좌표 점들이 맵 벽에서 map_wall_margin 이내(또는 맵 밖)인지."""
+    def near_map_wall(self, P, rng=None):
+        """전역 좌표 점들이 맵 벽에서 여유 이내(또는 맵 밖)인지. rng(LiDAR 거리)가 있으면 여유 = margin + per_m * rng."""
         if self.wall_dist is None:
             return np.zeros(P.shape[0], dtype=bool)
-        return self.map_wall_distance(P) < self.map_wall_margin
+        margin = self.map_wall_margin
+        if rng is not None and self.map_wall_margin_per_m > 0.0:
+            margin = margin + self.map_wall_margin_per_m * rng
+        return self.map_wall_distance(P) < margin
 
     def update_lidar_points(self):
         """최신 스캔을 ego 좌표계 (x 전방, y 좌측) 점들로 변환한다."""
@@ -732,7 +739,8 @@ class MPCNode(Node):
         s_p = win['s_rel'][k] + along - win['along_ego']
         in_track = ((lat < win['dl'][k] - self.wall_margin)
                     & (lat > -win['dr'][k] + self.wall_margin))
-        in_track &= ~self.near_map_wall(P)
+        rng = np.hypot(pts[:, 0] - self.lidar_x_offset, pts[:, 1])
+        in_track &= ~self.near_map_wall(P, rng)
         return s_p, lat, in_track
 
     def update_obstacle_memory(self, win):
@@ -1464,6 +1472,7 @@ class MPCNode(Node):
         dp("track_wall_margin", 0.15)
         dp("use_map_wall_filter", True)
         dp("map_wall_margin", 0.12)
+        dp("map_wall_margin_per_m", 0.0)
 
         # DP 경로 계획
         dp("avoid_clearance", 0.20)

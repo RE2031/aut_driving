@@ -4,6 +4,8 @@
   <arg name="map_name" description="Map folder and file name in stack_master/maps" />
   <arg name="sim" default="True" description="True/False if you want to run simulation" />
   <arg name="pose_source" default="pf" description="sim only: drive on pf (particle filter) or gt (ground truth) pose" />
+  <arg name="heading_filter_tau" default="0.5" description="sim only: pf heading complementary filter time constant [s], 0 = off" />
+  <arg name="ekf_step_dt_max" default="0.03" description="sim only: cap EKF step motion used for pf latency compensation [s], 0 = off" />
   <arg name="loc_algorithm" default="slam" description="'slam' / 'synpf' to switch localisation algorithm" />
 
   <let name="sensors_config" value="$(find-pkg-share stack_master)/config/sensors.yaml" />
@@ -34,6 +36,8 @@
       <arg name="map_path" value="$(var map_path)" />
       <arg name="map_name" value="$(var map_name)" />
       <arg name="pose_source" value="$(var pose_source)" />
+      <arg name="heading_filter_tau" value="$(var heading_filter_tau)" />
+      <arg name="ekf_step_dt_max" value="$(var ekf_step_dt_max)" />
     </include>
   </group>
 
