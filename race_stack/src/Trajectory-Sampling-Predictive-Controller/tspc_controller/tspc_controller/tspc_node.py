@@ -312,6 +312,7 @@ class MPCNode(Node):
         self.avoid_dec = float(gp("avoid_approach_decel"))
         self.avoid_max_speed = float(gp("avoid_max_speed"))
         self.avoid_release_on_clear = bool(gp("avoid_release_on_clear"))
+        self.avoid_release_path_clearance = max(0.0, float(gp("avoid_release_path_clearance")))
 
     def build_raceline_geometry(self):
         """레이스라인 누적거리, 접선/좌측 법선, 윈도우 크기를 미리 계산한다 (폐곡선 가정)."""
@@ -446,7 +447,7 @@ class MPCNode(Node):
         elif self.mode == AVOID:
             # 회피 속도 상한은 가장 가까운 앞쪽 장애물까지 거리에 맞춘 감속 곡선으로 적용 (급제동 방지)
             # 앞쪽(차 옆 포함) 장애물까지 거리. 이미 지나쳤으면 감속하지 않는다 (복귀 구간은 곡률 한계만 적용)
-            ahead = obs['s'][obs['s'] > -0.5 * self.settings.veh_length] if obs['s'].size else obs['s']
+            ahead = self.avoidance_obstacles_ahead(obs, win, off)
             if ahead.size:
                 gap = max(float(np.min(ahead)) - 0.5 * self.settings.veh_length, 0.0)
             else:
@@ -1177,15 +1178,43 @@ class MPCNode(Node):
         v_i = np.minimum(path['v_prof'], np.sqrt(ay / np.maximum(np.abs(kappa), 1e-4)))
         return float(np.min(np.sqrt(v_i ** 2 + 2.0 * self.dec_max * path['cum'])))
 
+    def can_release_avoidance_speed(self, heading_error):
+        return (self.avoid_release_on_clear
+                and not self.plan_relaxed and not self.recovering and not self.plan_infeasible
+                and abs(heading_error) <= self.rejoin_heading_tol
+                and self.lidar_local.size > 0
+                and time.monotonic() - self.last_scan_received_at <= 0.15)
+
+    def avoidance_obstacles_ahead(self, obs, win, offsets):
+        """Filter braking hazards by the chosen path without changing obstacle planning."""
+        half_length = 0.5 * self.settings.veh_length
+        mask = obs['s'] > -half_length
+        ahead = obs['s'][mask]
+        if (not ahead.size or self.avoid_release_path_clearance <= 0.0
+                or self.avoid_max_speed <= 0.0 or self.wall_brake_decel <= 0.0
+                or not self.swept_lidar_brake or self.wall_dist is None
+                or not self.can_release_avoidance_speed(win['psi_err'])):
+            return ahead
+
+        lower_s, upper_s = ahead - half_length, ahead + half_length
+        path_start = np.interp(lower_s, win['s'], offsets)
+        path_end = np.interp(upper_s, win['s'], offsets)
+        inside_span = (lower_s[:, None] <= win['s']) & (win['s'] <= upper_s[:, None])
+        path_low = np.minimum(np.minimum(path_start, path_end),
+                              np.where(inside_span, offsets, math.inf).min(axis=1))
+        path_high = np.maximum(np.maximum(path_start, path_end),
+                               np.where(inside_span, offsets, -math.inf).max(axis=1))
+        obstacle_d = obs['d'][mask]
+        lateral_clearance = np.maximum(path_low - obstacle_d, obstacle_d - path_high) - self.veh_half
+        outside_plan = (lower_s < win['s'][0]) | (upper_s > win['s'][-1])
+        clearance_required = max(self.clear, self.avoid_release_path_clearance)
+        return ahead[outside_plan | (lateral_clearance <= clearance_required)]
+
     def avoidance_speed_cap(self, gap, heading_error):
         """Restore the normal speed limits after a clear, aligned avoidance pass."""
         if self.avoid_max_speed <= 0.0:
             return math.inf
-        if (self.avoid_release_on_clear and gap == math.inf
-                and not self.plan_relaxed and not self.recovering and not self.plan_infeasible
-                and abs(heading_error) <= self.rejoin_heading_tol
-                and self.lidar_local.size > 0
-                and time.monotonic() - self.last_scan_received_at <= 0.15):
+        if gap == math.inf and self.can_release_avoidance_speed(heading_error):
             return math.inf
         return self.avoid_max_speed
 
@@ -1492,6 +1521,7 @@ class MPCNode(Node):
         dp("avoid_approach_decel", 1000.0)
         dp("avoid_max_speed", 0.0)
         dp("avoid_release_on_clear", False)
+        dp("avoid_release_path_clearance", 0.0)
 
     def show_waypoints(self):
         self.wpts_marker.points = []

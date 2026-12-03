@@ -275,6 +275,10 @@ Set `avoid_release_on_clear:=true` to release this cap once no obstacle remains
 ahead, the car is aligned, and recent valid LiDAR returns are available.
 Recovery, relaxed paths and infeasible plans retain the lower cap. The
 raceline, curvature and footprint speed limits still apply.
+An optional `avoid_release_path_clearance` permits the speed check to skip
+obstacle points with more than that lateral clearance from the selected path.
+The check spans the vehicle length and requires both wall and LiDAR footprint
+braking. Obstacle planning and collision checks still use all points.
 With the wall limit active, `swept_lidar_brake` also checks LiDAR returns against
 the swept vehicle footprint using the scan-time pose. These checks are opt-in.
 The offline JSONL records the number of commands reduced by the footprint limit.
@@ -309,6 +313,13 @@ above the 1.65 m/s cap applied near obstacles. With only the top speed raised
 to 5.4 m/s, the vehicle hit an obstacle on lap 3 while travelling at 0.45 m/s.
 Raising `avoid_min_clearance` to 0.10 m at 5.4 m/s produced 11 clean laps
 before obstacle contact on lap 12. These 5.4 m/s trials remain experimental.
+
+The live 3.2 m/s ROS demo on seed 1501 with three obstacles finished all 20
+timed laps with zero hits. Its best lap was 23.95 s and its median was 26.94 s.
+
+In the offline 4.4 m/s comparison, adding `-p avoid_release_path_clearance:=0.28`
+finished 20 clean laps with a 20.24 s best and 25.22 s median flying lap.
+The clear-section command reached 4.4 m/s while the controller was in AVOID.
 
 ### Known limitations
 
