@@ -129,11 +129,11 @@ tspc_node:
     max_sight: 5.0
 
     # ===== 고속(랩타임) 실험 설정: 아래 값이 위 값을 덮어씁니다 =====
-    # 구성: 장애물 없을 때 고속 추종(Stanley + 지연 보상) / 장애물 구간은 검증된 저속 회피(DP + Pure Pursuit)
-    # 오프라인 평가(실제 스택 조건: 40ms 지연 + scan/pose 비동기):
-    #   장애물 없음 플라잉 랩 8.96 s, 장애물 2개(seed 2026) 8랩 무충돌 최고 12.5 s,
-    #   장애물 5개 시드 8개 x 3랩 무충돌 최고 16.6 s.
-    #   avoid_speed 2.5 로 올리면 장애물 5개 13.6 s 지만 충돌 1/8 (충돌 우선이라 1.5 로 둠)
+    # 구성: 장애물 없을 때 고속 추종(Stanley + 지연 보상) / 장애물 구간은 DP 회피 경로 + Pure Pursuit
+    # 회피 속도는 G6 설정 (dev_notes/2026-12-04_회피속도_상향_G6_랩타임.md):
+    #   avoid_speed 3.5, avoid_tight_speed 2.5 + 속도 비례 여유(clearance_speed_gain 0.04, hard 0.01)
+    # 오프라인 평가(실제 스택 조건: 40ms 지연 + scan/pose 비동기, 랩 3개, 무작위 배치):
+    #   장애물 없음 플라잉 랩 8.98 s, 장애물 1개 9.45 s, 3개 10.32 s, 5개 11.06 s (평균), 충돌 0/64
     speed_scale: 1.0
     max_speed: 12.0
     # 결승선 통과 속도 상한 [m/s] (0 = 사용 안 함). race_manager가 랩마다 장애물을 결승선 5 m 앞에
@@ -150,17 +150,17 @@ tspc_node:
     steer_lookahead_time: 0.04
     speed_ay_max: 8.0
     safety_mode: "path"
-    avoid_speed: 1.5
-    avoid_tight_speed: 1.0
+    avoid_speed: 3.5
+    avoid_tight_speed: 2.5
     obstacle_detect_distance: 8.0
-    clearance_speed_gain: 0.0
+    clearance_speed_gain: 0.04
     rejoin_heading_tolerance: 0.1
     path_kappa_smooth_points: 11
     speed_cmd_accel: 12.0
     understeer_gain: 0.02
     avoid_approach_decel: 4.0
     speed_cmd_decel: 12.0
-    clearance_speed_gain_hard: 0.0
+    clearance_speed_gain_hard: 0.01
     plan_stop_after_infeasible: 5
     avoid_ay_max: 0.0
     replan_reset_distance: 0.0

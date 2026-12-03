@@ -119,7 +119,7 @@ Each pose message runs this pipeline:
 | --- | --- | --- |
 | Speed | `speed_scale 0.25` (max ~2.6 m/s) | full raceline speed, lateral accel ≤ 8 m/s² |
 | Steering | Pure Pursuit | Stanley + delay compensation (0.04 s); Pure Pursuit while avoiding |
-| Avoidance speed | 1.5 m/s | 1.5 m/s, approached with a 5 m/s² slow-down curve |
+| Avoidance speed | 1.5 m/s | 3.5 m/s (2.5 m/s in tight gaps), clearance grows with speed; approached with a 4 m/s² slow-down curve |
 | Recovery mode | off | on |
 
 Every parameter is documented in Korean comments inside the YAML files. `tspc_params_fast.yaml` overrides values at the bottom of the file.
@@ -130,12 +130,12 @@ These results come from the offline harness (`tools/`) on `berlin` with the race
 
 - **Default config:** 40/40 seeds (4 random obstacles, one lap each) completed without collision. Lap ≈ 30–36 s.
 - **Fast config, no obstacles:** flying lap ≈ 9.0 s. This includes an emulated 40 ms sensor/actuation delay and asynchronous scan/pose.
-- **Fast config, 2 obstacles, 10 laps per seed:** best flying lap ≈ 11.8–11.9 s. 1 of 4 seeds still had a collision, so treat this config as experimental.
+- **Fast config with obstacles** (random layouts, 3 laps each, emulated delay): mean flying lap 9.45 s (1 obstacle), 10.32 s (3), 11.06 s (5); 0 collisions in 64 runs. Details in `dev_notes/2026-12-04_회피속도_상향_G6_랩타임.md` at the repository root.
 
 ### Known limitations
 
 - With the default config (`recovery_enable: false`), a chicane of two obstacles about 1 m apart that forces opposite sides can leave the car stopped (`STOP`).
-- Testing used `pose_source:=gt`. With the particle filter (`pose_source:=pf`), poses arrive about 30 ms late and are stamped at publish time. Wall points can then be smeared into phantom obstacles during fast turns. This mode is not tuned yet.
+- The offline results above use ground-truth pose. With the particle filter (`pose_source:=pf`) the real stack was also run (see `dev_notes/`), but a rare pf divergence and a 2 m chicane collision remain open.
 - Not tested on a physical car. Check `lidar_x_offset` (base_link → laser), vehicle dimensions, speed limits and the drive speed sign before running on hardware.
 
 ## Offline evaluation tools

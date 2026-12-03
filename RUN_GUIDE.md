@@ -100,7 +100,8 @@ ros2 launch race_manager race_manager_launch.xml map_name:=berlin seed:=2026 num
 
 ## 5. 참고 사항
 
-- `tspc_params_fast.yaml`은 실험용 고속 설정이다. 시뮬레이션에서 장애물 2개를 두고 주행했을 때 일부 경우에 충돌이 발생했다.
+- `tspc_params_fast.yaml`은 고속 설정이다. 회피 속도를 올린 G6 설정을 적용했다 (`dev_notes/2026-12-04_회피속도_상향_G6_랩타임.md`).
+  pf 실주행에서도 드물게 충돌이 남아 있다 (2 m 간격 시케인, 드문 pf 위치 튐).
   안정적으로 주행하려면 터미널 2에서 `params:=...` 부분을 빼고 기본 설정(`tspc_params.yaml`)으로 실행한다.
 - pf 위치 추정 개선 내용은 `dev_notes/2026-12-03_pf_위치추정_지연과_발산.md`에 정리했다.
 - pf heading 보완 필터와 EKF 이동량 제한(유령 장애물, s≈40 급정지 수정)은 `dev_notes/2026-12-03_pf_유령장애물과_위치튐_급정지.md`에 정리했다.
