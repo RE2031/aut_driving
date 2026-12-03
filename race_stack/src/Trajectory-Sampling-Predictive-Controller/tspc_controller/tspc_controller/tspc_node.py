@@ -453,7 +453,8 @@ class MPCNode(Node):
             ld = self.lookahead + self.lookahead_gain * v
         ld = float(np.clip(ld, self.lookahead_min, self.lookahead_max))
         # 저속 회피용 PP 는 충분히 감속한 뒤에만 쓴다 (고속 PP 는 코너 안쪽을 가로질러 벽에 닿는다)
-        use_pp = (self.recovering or (self.mode == AVOID and self.avoid_tracker == "pp")) \
+        # avoid_tracker: same 이면 모든 모드(복구 포함)에서 tracker 하나만 쓴다
+        use_pp = self.avoid_tracker == "pp" and (self.recovering or self.mode == AVOID) \
             and self.current_speed <= self.avoid_tracker_max_v
         if self.tracker == "stanley" and not use_pp:
             self.path_steer = self.stanley_steer(path)

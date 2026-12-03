@@ -140,6 +140,8 @@ tspc_node:
     # 새로 놓기 때문에, 9 m/s로 지나가면 회피가 늦어 벽에 부딪힌다 (dev_notes 참고). 선 앞뒤 ±0.5 m에 적용.
     line_speed_cap: 7.0
     line_speed_cap_half_length: 0.5
+    # 추종기: 레이스라인(FOLLOW)은 Stanley, 회피·복구 경로는 Pure Pursuit (avoid_tracker: pp).
+    # 하나로 통일한 경우와 비교한 근거는 dev_notes/2026-12-04_추종기_통일_시도와_혼합_유지_근거.md
     tracker: "stanley"
     stanley_k: 3.0
     steer_filter_alpha: 1.0
