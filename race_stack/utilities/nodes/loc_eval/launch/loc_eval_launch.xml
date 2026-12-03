@@ -1,0 +1,12 @@
+<launch>
+  <!-- Development only. Reads ground truth to SCORE localisation; nothing here feeds the car. -->
+  <arg name="log_dir" default="loc_eval_logs" />
+  <arg name="tag" default="" description="free text saved with the run, e.g. 'baseline' or 'fix1'" />
+  <arg name="map_name" default="berlin" />
+  <let name="wpnts" value="$(find-pkg-prefix stack_master)/../../stack_master/maps/$(var map_name)/global_waypoints.json" />
+  <node pkg="loc_eval" exec="loc_eval_node" name="loc_eval" output="screen">
+    <param name="log_dir" value="$(var log_dir)" />
+    <param name="tag" value="$(var tag)" />
+    <param name="waypoints_file" value="$(var wpnts)" />
+  </node>
+</launch>

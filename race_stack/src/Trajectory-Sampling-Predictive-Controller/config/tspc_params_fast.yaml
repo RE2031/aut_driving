@@ -136,10 +136,40 @@ tspc_node:
     speed_lookahead_time: 0.2
     # 실제 스택 지연(odom 14ms + 처리 6ms + 적용 ~10ms)을 보상: 이 시간만큼 앞의 자세로 조향 계산
     steer_lookahead_time: 0.04
+    # 지연 보상에 쓰는 yaw rate: measured = EKF 측정값 (command = 직전 조향 명령으로 예측하면
+    # 그 명령이 다시 heading 오차로 들어와 고속에서 조향이 매 주기 좌우로 뒤집힌다)
+    steer_predict_yaw_rate: measured
+    # Stanley 기준점을 가장 가까운 경로 '점'이 아니라 경로 '위'의 투영점으로 (heading 계단 제거)
+    stanley_interpolate: true
+    # Stanley 횡오차 항(경로 접근 각도) 상한 [deg]. 저속 출발에서 0.9 m 오프셋에 ~70°로
+    # 들어가라고 해서 레이스라인을 지나쳐 흔들리던 것을 줄인다.
+    stanley_max_intercept_deg: 30.0
+    # hairpin 진입 진동 대책 (2026-11-30, 개발 노트 hairpin_oscillation):
+    # 강한 제동 중 조향하면 이 차는 하중 이동으로 yaw 응답이 수 배가 되거나 스스로 불안정해진다.
+    # 그 과회전을 Stanley 가 되돌리며 조향이 크게 출렁이면 조향 서보(3.2 rad/s)가 못 따라가
+    # 위상이 17-42 deg 더 늦어지고 발산한다.
+    #  - 제동 안정 한계: 제동이 조향 대비 yaw 이득을 정속의 3배 이상으로 키우지 않게 감속을 제한
+    #  - heading 게인 0.7: 같은 오차에 요구 조향 진폭을 줄여 서보 한계 영역에 덜 들어가게
+    # 검증 배치(seed 3 x 장애물 0/1/3/5, pf): 평균 랩 0개 0.3 -> 6.0, 1개 0 -> 3.3, 3개 0.3 -> 2.0, 5개 0 -> 1.7
+    speed_brake_gain_ratio_max: 3.0
+    stanley_k_heading: 0.7
+    # 회피 경로 계획에서 커브 안쪽 여유를 Pure Pursuit 가 파고드는 양(ld^2*kappa/8)만큼 줄여 본다
+    # (2026-12-01, 개발 노트 s_corner_avoid). 급커브 안쪽 좁은 틈을 고르다 안쪽 벽/장애물에 닿던 것 방지.
+    # 오프라인: S자 진입부 장애물 후보 152개 충돌 15 -> 0, 트랙 전체 무작위 30회 충돌 4 -> 2 (랩타임 손해 없음)
+    plan_tracker_cut_margin: true
+    # 시야 거리 속도 제한 (2026-12-01, 개발 노트 sight_limit): 정적 맵에서 레이스라인 앞쪽이 보이는 거리 S
+    # 안에서 멈출 수 있는 속도로 달린다 (v*0.15 + v^2/(2*4) <= S). 코너 안쪽 벽에 가려 2.7 m 앞에서야
+    # 보이는 장애물(S자 진입부) 대비. 실제 가려진 배치 테스트 충돌 4/7 -> 2/20.
+    # 대가: 장애물 없을 때 랩 약 +0.5 s (오프라인 8.90 -> 9.40 s). a=5 는 +0.16 s 지만 효과 없음(4/7).
+    speed_sight_decel: 4.0
     speed_ay_max: 8.0
     safety_mode: "path"
-    avoid_speed: 1.5
-    avoid_tight_speed: 1.0
+    # 회피 속도 / 좁은 통로(계획 여유 < avoid_clearance) 속도. 1.5/2.0 -> 3.0/3.0 (2026-12-03, 개발 노트
+    # avoid_speed_select): 오프라인 10랩 완주율 96.3% -> 93.3% (300회, 짝 비교 p=0.06, 유의하지 않음),
+    # pf+노이즈 4/8 -> 6/8, 베스트 랩 장애물 1/3/5개 0.6/1.6/2.5 s 단축. 2.5 는 완주율이 유의하게 낮고(p=0.03)
+    # 3.5 는 스위퍼 벽 충돌로 88%. (이전: tight 1.0 -> 2.0, 2026-12-01 개발 노트 avoid_speed)
+    avoid_speed: 3.0
+    avoid_tight_speed: 3.0
     obstacle_detect_distance: 8.0
     clearance_speed_gain: 0.0
     plan_consistency_decay: 100.0

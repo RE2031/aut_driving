@@ -40,6 +40,10 @@ class Spawner:
 
     def place(self):
         p = self.p
+        if getattr(self, 'fixed', None) is not None:      # --cand-window / --cands: fixed cubes, every lap
+            fx = self.fixed if isinstance(self.fixed, list) else [self.fixed]
+            RaceCar.static_obstacles = [(c.x, c.y, c.theta, p['obstacle_size'], p['obstacle_size']) for c in fx]
+            return ','.join(c.id for c in fx), fx
         recipe, spread, slots = self.rng.choice(self.recipes)
         chosen, _ = draw(self.cands, self.nobs, self.rng, self.track, wall_margin=p['wall_margin'],
                          size=p['obstacle_size'], min_obstacle_gap=p['min_obstacle_gap'],
@@ -84,6 +88,7 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
     obs_hist = collections.deque(maxlen=obs_delay + 1)
     cmd_q = collections.deque([(0.0, 0.0)] * cmd_delay)
     vmax = 0.0
+    vover = 0.0   # how far above the planned speed profile the car got (catches 'fast because it did not brake')
     dd = []
     jumps = []
     stop_t = [0.0, []]
@@ -114,6 +119,8 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
             od.pose.pose.orientation.w = math.cos(th / 2)
             od.twist.twist.linear.x = float(obs['linear_vels_x'][0])
             od.twist.twist.linear.y = float(obs['linear_vels_y'][0])
+            # steer_predict_yaw_rate: measured reads this (the live EKF publishes it)
+            od.twist.twist.angular.z = float(obs['ang_vels_z'][0])
             node.pose_update(od)
             m = node.drive_pub.last
             cmd_q.append((m.drive.steering_angle, m.drive.speed))
@@ -127,6 +134,7 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
             px, py = od.pose.pose.position.x, od.pose.pose.position.y
             i = int(np.argmin((wp[:, 1] - px) ** 2 + (wp[:, 2] - py) ** 2))
             s = node.s[i]
+            vover = max(vover, float(obs['linear_vels_x'][0]) - float(node.speed_profile[i]))
             if node.mode == 'FOLLOW':
                 dd.append(float(np.dot([px - wp[i, 1], py - wp[i, 2]], node.nrm[i])))
             if s_prev is not None:
@@ -157,7 +165,7 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
     node.destroy_node()
     env.close()
     drms = round(float(np.sqrt(np.mean(np.square(dd)))), 3) if dd else None
-    return {'result': result, 'laps': lap_times, 'vmax': round(vmax, 2), 'fan': fan, 'drms': drms, 'jumps': jumps[:5], 'stop': round(stop_t[0], 2),
+    return {'result': result, 'laps': lap_times, 'vmax': round(vmax, 2), 'vover': round(vover, 2), 'fan': fan, 'drms': drms, 'jumps': jumps[:5], 'stop': round(stop_t[0], 2),
             'stops': [(a, round(b - a + 0.02, 2), c) for a, b, c in stop_t[1]][:8],
             'recipes': recipes}
 
@@ -176,6 +184,11 @@ def main():
     ap.add_argument('--obs-delay', type=int, default=0, help='관측 지연 (10 ms 스텝)')
     ap.add_argument('--cmd-delay', type=int, default=0, help='명령 지연 (20 ms 제어 주기)')
     ap.add_argument('--live', action='store_true', help='scan 100 Hz + 타임스탬프 (실제 스택과 같은 비동기 조건)')
+    ap.add_argument('--cand-window', type=float, nargs=2, default=None, metavar=('S0', 'S1'),
+                    help='race manager 후보 중 s 가 이 구간인 것을 하나씩 고정 배치해 각각 실행')
+    ap.add_argument('--min-severity', type=float, default=0.0, help='--cand-window: 레이스라인을 이만큼 이상 막는 후보만')
+    ap.add_argument('--cands', default='', help='이 후보 id 들(쉼표)을 고정 배치 (race manager 로그의 배치 재현)')
+    ap.add_argument('--part', default='0/1', help='--cand-window: 후보를 N 등분한 k 번째만 (병렬 실행용, k/N)')
     a = ap.parse_args()
     rclpy.init(args=['--ros-args', '-r', '__node:=tspc_node', '--params-file', a.params,
                      '-p', f'map_dir:={h.MAP_DIR}', '-p', 'map_name:=berlin']
@@ -183,6 +196,26 @@ def main():
     mod = h.load_node_module(a.node_py)
     track = h.Track(f'{h.MAP_DIR}/global_waypoints.json')
     rm = yaml.safe_load(open(h.RM_PARAMS))
+    if a.cands:
+        base = Spawner(track, 0, rm, 1)
+        ids = a.cands.split(',')
+        base.fixed = [next(c for c in base.cands if c.id == i) for i in ids]
+        r = run(mod, base, a.laps, a.tmax, a.verbose, a.obs_delay, a.cmd_delay, a.live)
+        print(f"cands={a.cands} {r['result']} laps={r['laps']} stop_time={r['stop']} stops(t,dur,s)={r['stops']}", flush=True)
+        rclpy.shutdown()
+        return
+    if a.cand_window:
+        base = Spawner(track, 0, rm, 1)
+        s0, s1 = a.cand_window
+        pool = [c for c in base.cands if s0 <= c.s <= s1 and c.severity >= a.min_severity]
+        k, n = (int(x) for x in a.part.split('/'))
+        for c in pool[k::n]:
+            base.fixed = c
+            r = run(mod, base, a.laps, a.tmax, a.verbose, a.obs_delay, a.cmd_delay, a.live)
+            print(f"cand={c.id} s={c.s:.1f} d={c.d:+.2f} theta={math.degrees(c.theta):.0f} sev={c.severity:.2f} "
+                  f"side={c.side} {r['result']} laps={r['laps']} stop_time={r['stop']}", flush=True)
+        rclpy.shutdown()
+        return
     if a.no_obs:
         seeds = [None]
     else:
@@ -193,7 +226,7 @@ def main():
         r = run(mod, sp, a.laps, a.tmax, a.verbose, a.obs_delay, a.cmd_delay, a.live)
         flying = r['laps'][1:]
         print(f"seed={seed} {r['result']} laps={r['laps']} best_flying="
-              f"{min(flying) if flying else None} vmax={r['vmax']} fan_override={r['fan']} d_rms={r['drms']} s_jumps={r['jumps']} stop_time={r['stop']} stops(t,dur,s)={r['stops']}", flush=True)
+              f"{min(flying) if flying else None} vmax={r['vmax']} overspeed={r['vover']} fan_override={r['fan']} d_rms={r['drms']} s_jumps={r['jumps']} stop_time={r['stop']} stops(t,dur,s)={r['stops']}", flush=True)
     rclpy.shutdown()
 
 
