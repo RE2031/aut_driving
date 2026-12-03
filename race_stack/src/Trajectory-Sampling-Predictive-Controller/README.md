@@ -215,6 +215,19 @@ collision on lap 7 of seed 1 at s = 16.0 m. Applying a 1.5 m/s² curvature cap
 to that higher passing speed completed ten laps in seeds 0 and 1, but its
 flying-lap medians (13.12 s and 13.14 s) were slower than the 6.5 m/s cap.
 
+At 7.0 m/s, seed 2 hit a wall on lap 10 at s = 23.29 m while avoiding at
+1.01 m/s. Increasing `track_boundary_min_margin` from 0.05 to 0.12 m allowed
+all four seeds (0–3) to finish ten laps with a best flying lap of 11.84 s.
+The 8.0 m/s cap completed ten laps in seven of eight seeds and delivered a
+10.76 s flying lap in seed 5. Seed 7 hit a wall on lap 4 at s = 23.8 m, so
+the 8.0 m/s cap remains a comparison candidate.
+
+In the ROS follow-up, a 4.0 m/s cap with `avoid_approach_decel:=2.5` completed
+nine clean laps before a wall hit. The latest-scan queue was verified on a
+separate ROS domain, and all ten offline lap times in seed 1 matched the
+previous controller. The first ROS race with that queue and the 4.0 m/s cap
+hit a wall before completing a timed lap.
+
 ### Known limitations
 
 - With the default config (`recovery_enable: false`), a chicane of two obstacles about 1 m apart that forces opposite sides can leave the car stopped (`STOP`).
