@@ -8,6 +8,7 @@ Usage: python3 race_eval.py <tspc_node.py> <params.yaml> [--seeds 0-9] [--laps 3
                             [--no-obs] [--set k:=v ...]
 """
 import argparse
+from collections import Counter, deque
 from contextlib import nullcontext
 import json
 import math
@@ -53,8 +54,8 @@ class Spawner:
         return recipe, chosen
 
 
-def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live=False):
-    import collections
+def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live=False,
+        progress_label=None):
     sim_params = {k: float(v) for k, v in yaml.safe_load(open(h.SIM_PARAMS)).items()}
     env = h.gym.make('f110_gym:f110-v1', map=f'{h.MAP_DIR}/berlin', map_ext='.png',
                      params=sim_params, num_agents=1, disable_env_checker=True).unwrapped
@@ -81,12 +82,14 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
     L = node.track_length
     s_prev, progress = None, 0.0
     lap_t0, lap_times = 0.0, []
+    lap_mode_steps = Counter()
+    lap_mode_seconds = []
     steer = speed = 0.0
     result = 'timeout'
     impact = None
     k = 0
-    obs_hist = collections.deque(maxlen=obs_delay + 1)
-    cmd_q = collections.deque([(0.0, 0.0)] * cmd_delay)
+    obs_hist = deque(maxlen=obs_delay + 1)
+    cmd_q = deque([(0.0, 0.0)] * cmd_delay)
     vmax = 0.0
     dd = []
     jumps = []
@@ -141,6 +144,12 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
             s_prev = s
             if progress >= (len(lap_times) + 1) * L:
                 lap_times.append(round(clock['t'] - lap_t0, 2))
+                mode_seconds = {mode: steps / 100 for mode, steps in sorted(lap_mode_steps.items())}
+                lap_mode_seconds.append(mode_seconds)
+                lap_mode_steps.clear()
+                if progress_label is not None:
+                    print(f"{progress_label} lap={len(lap_times)}/{laps} "
+                          f"seconds={lap_times[-1]:.2f} mode_seconds={mode_seconds}", flush=True)
                 lap_t0 = clock['t']
                 if len(lap_times) >= laps:
                     result = 'done'
@@ -151,6 +160,7 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
         if cmd_q:
             steer, speed = cmd_q.popleft() if len(cmd_q) > cmd_delay else (steer, speed)
         before_step = obs
+        lap_mode_steps[node.mode] += 1
         obs, _, _, _ = env.step(np.array([[steer, speed]]))
         clock['t'] += 0.01
         k += 1
@@ -177,7 +187,7 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
     drms = round(float(np.sqrt(np.mean(np.square(dd)))), 3) if dd else None
     return {'result': result, 'laps': lap_times, 'vmax': round(vmax, 2), 'fan': fan, 'drms': drms, 'jumps': jumps[:5], 'stop': round(stop_t[0], 2),
             'stops': [(a, round(b - a + 0.02, 2), c) for a, b, c in stop_t[1]][:8],
-            'recipes': recipes, 'impact': impact}
+            'recipes': recipes, 'impact': impact, 'lap_mode_seconds': lap_mode_seconds}
 
 
 def main():
@@ -194,6 +204,7 @@ def main():
     ap.add_argument('--obs-delay', type=int, default=0, help='관측 지연 (10 ms 스텝)')
     ap.add_argument('--cmd-delay', type=int, default=0, help='명령 지연 (20 ms 제어 주기)')
     ap.add_argument('--live', action='store_true', help='scan 100 Hz + 타임스탬프 (실제 스택과 같은 비동기 조건)')
+    ap.add_argument('--progress', action='store_true', help='Print controller mode times after each lap.')
     ap.add_argument('--results-jsonl', type=Path, help='Write and flush one JSON record per completed seed.')
     a = ap.parse_args()
     rclpy.init(args=['--ros-args', '-r', '__node:=tspc_node', '--params-file', a.params,
@@ -212,7 +223,8 @@ def main():
         with output as records:
             for seed in seeds:
                 sp = None if seed is None else Spawner(track, seed, rm, a.nobs)
-                r = run(mod, sp, a.laps, a.tmax, a.verbose, a.obs_delay, a.cmd_delay, a.live)
+                r = run(mod, sp, a.laps, a.tmax, a.verbose, a.obs_delay, a.cmd_delay, a.live,
+                        progress_label=f'seed={seed}' if a.progress else None)
                 flying = r['laps'][1:]
                 best = min(flying) if flying else None
                 print(f"seed={seed} {r['result']} laps={r['laps']} best_flying="

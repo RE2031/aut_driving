@@ -119,7 +119,7 @@ Each pose message runs this pipeline:
 | --- | --- | --- |
 | Speed | `speed_scale 0.25` (max ~2.6 m/s) | raceline profile capped at 6.0 m/s, lateral accel ≤ 8 m/s² |
 | Steering | Pure Pursuit | Stanley + delay compensation (0.04 s); Pure Pursuit while avoiding |
-| Avoidance speed | 1.5 m/s | 1.5 m/s, approached with a 5 m/s² slow-down curve |
+| Avoidance speed | 1.5 m/s | 1.5 m/s, approached with a 4 m/s² slow-down curve |
 | Recovery mode | off | on |
 
 Every parameter is documented in Korean comments inside the YAML files. `tspc_params_fast.yaml` overrides values at the bottom of the file.
@@ -166,6 +166,34 @@ the 6.0 m/s speed cap and the original 8.0 m/s² lateral-acceleration cap.
 Times are best flying laps, including laps completed before a collision.
 The measurements use the offline F110Gym harness with ground-truth poses.
 
+### Berlin continuous ROS run
+
+With `pose_source:=gt`, `tspc_params.yaml` and `recovery_enable:=true`, the
+scorer recorded 14 consecutive timed laps with zero obstacle or wall hits.
+Seed 1 drew two obstacles per lap, and the controller kept publishing directly
+to `/drive` across finish-line crossings. The 10th lap took 36.05 s. The first
+wall contact came on the next lap, at map position (1.47 m, −16.42 m).
+
+In a separate ROS run with the same seed and obstacle count, the fast profile
+with `max_speed:=4.0` and `speed_ay_max:=5.5` finished all ten timed laps with
+zero hits. Its best lap was 16.71 s and its median was 18.06 s. Start the
+base system with `pose_source:=gt` and the race manager with `seed:=1` and
+`num_obstacles:=2`, then pass these overrides when starting the controller:
+
+```bash
+ros2 run tspc_controller tspc_node --ros-args -r __node:=tspc_node \
+    --params-file config/tspc_params_fast.yaml -p map_name:=berlin \
+    -p map_dir:=/path/to/race_stack/stack_master/maps/berlin \
+    -p max_speed:=4.0 -p speed_ay_max:=5.5
+```
+
+The offline seed 1 comparison used two obstacles per lap, 20 ms observation
+delay, 20 ms command delay and asynchronous scans. Both profiles finished ten
+laps. The 6.0 m/s cap finished with a 12.50 s best and 13.18 s median flying
+lap. The 7.5 m/s candidate with `speed_ay_max:=5.5`,
+`avoid_approach_decel:=3.3` and `avoid_speed:=1.7` took 13.30 s best and
+14.30 s median, so the offline fast profile keeps the 6.0 m/s cap.
+
 ### Known limitations
 
 - With the default config (`recovery_enable: false`), a chicane of two obstacles about 1 m apart that forces opposite sides can leave the car stopped (`STOP`).
@@ -184,7 +212,7 @@ python3 race_eval.py ../tspc_controller/tspc_controller/tspc_node.py ../config/t
 python3 offline_eval.py ../tspc_controller/tspc_controller/tspc_node.py ../config/tspc_params.yaml --seeds 0-9
 ```
 
-The tools locate `race_stack` relative to their checkout. Set `FORZA_RACE_STACK` to use a different workspace. Pass `--results-jsonl <path>` to `race_eval.py` to save one record per seed, including the pose and measured speed immediately before a collision.
+The tools locate `race_stack` relative to their checkout. Set `FORZA_RACE_STACK` to use a different workspace. Pass `--results-jsonl <path>` to `race_eval.py` to save one record per seed, including the pose and measured speed immediately before a collision and time spent in each controller mode for each completed lap. Add `--progress` to print those timings as laps finish.
 
 ## Author
 
