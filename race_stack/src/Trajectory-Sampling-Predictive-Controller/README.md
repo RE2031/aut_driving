@@ -253,6 +253,20 @@ the prior ROS runs. The 7.0 m/s cap and 0.12 m minimum wall margin were kept
 from the earlier candidate. The 1.5 m/s obstacle passing cap is inherited
 from the fast profile.
 
+The profile passed three of nine 20-lap ROS trials with no wall or obstacle
+hits. Each cell gives the count of clean timed laps before the first collision
+or the 20-lap limit.
+
+| Seed | 1 obstacle | 3 obstacles | 5 obstacles configured |
+| --- | --- | --- | --- |
+| 42 | 20 | 20 | 14 |
+| 1501 | 15 | 0 | 0 |
+| 2033 | 20 | 0 | 0 |
+
+The three-obstacle pass in seed 42 recorded a 12.44 s best and 14.68 s median.
+All six incomplete trials ended with wall contacts. The five-obstacle trial
+in seed 42 placed only four obstacles on lap 8.
+
 ### Known limitations
 
 - With the default config (`recovery_enable: false`), a chicane of two obstacles about 1 m apart that forces opposite sides can leave the car stopped (`STOP`).
