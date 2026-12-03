@@ -249,6 +249,7 @@ class MPCNode(Node):
         self.use_map_filter = bool(gp("use_map_wall_filter"))
         self.map_wall_margin = float(gp("map_wall_margin"))
         self.wall_brake_decel = max(0.0, float(gp("wall_brake_decel")))
+        self.swept_lidar_brake = bool(gp("swept_lidar_brake"))
         self.obs_depth = float(gp("obstacle_assumed_depth"))
 
         # 차체 가장자리 ~ 장애물 점 사이 간격: 최소(hard) / 원하는(soft) 값
@@ -673,7 +674,27 @@ class MPCNode(Node):
         boundary = self.wall_body_radius + self.map_res / math.sqrt(2.0)
         # If the current pose is already in the margin, allow motion that maintains
         # or increases clearance. This avoids trapping a car parallel to the wall.
-        blocked = np.flatnonzero(clearance[1:] < min(boundary, clearance[0]))
+        unsafe = clearance[1:] < min(boundary, clearance[0])
+        if self.swept_lidar_brake:
+            if self.last_scan is None:
+                scan_pose = self.current_x, self.current_y, self.current_yaw
+            else:
+                stamp = self.last_scan.header.stamp
+                scan_pose = self.pose_at(stamp.sec + stamp.nanosec * 1e-9)
+            sx, sy, yaw = scan_pose
+            cy, sn = math.cos(yaw), math.sin(yaw)
+            lx, ly = self.lidar_local.T
+            point_x = sx + cy * lx - sn * ly
+            point_y = sy + sn * lx + cy * ly
+            reach = distance + 0.5 * self.settings.veh_length + boundary
+            nearby = np.hypot(point_x - self.current_x, point_y - self.current_y) <= reach
+            if np.any(nearby):
+                dx = px[:, :, None] - point_x[nearby]
+                dy = py[:, :, None] - point_y[nearby]
+                clearance_sq = (dx * dx + dy * dy).min(axis=(1, 2))
+                lidar_margin_sq = (self.wall_body_radius + 0.015) ** 2
+                unsafe |= clearance_sq[1:] < min(lidar_margin_sq, clearance_sq[0])
+        blocked = np.flatnonzero(unsafe)
         if blocked.size == 0:
             return speed
         available = arc[blocked[0]]
@@ -1410,6 +1431,7 @@ class MPCNode(Node):
         dp("use_map_wall_filter", True)
         dp("map_wall_margin", 0.12)
         dp("wall_brake_decel", 0.0)
+        dp("swept_lidar_brake", False)
 
         # DP 경로 계획
         dp("avoid_clearance", 0.20)
