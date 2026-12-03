@@ -228,6 +228,31 @@ separate ROS domain, and all ten offline lap times in seed 1 matched the
 previous controller. The first ROS race with that queue and the 4.0 m/s cap
 hit a wall before completing a timed lap.
 
+### Berlin ROS simulator profile
+
+The ROS bridge and race manager recorded ten clean laps in seed 1 with two
+obstacles per lap, a 12.51 s best lap and a 13.43 s median. This run fed
+simulator ground-truth odometry directly to TSPC. Localization and RViz were
+outside this benchmark's ROS domain.
+
+With the simulator bridge and race manager running in the same ROS domain,
+load the Berlin overlay after the experimental fast profile:
+
+```bash
+ros2 run tspc_controller tspc_node --ros-args -r __node:=tspc_node \
+    -r /car_state/odom:=/car_state/odom_GT \
+    --params-file config/tspc_params_fast.yaml \
+    --params-file config/tspc_params_berlin_ros.yaml \
+    -p map_name:=berlin -p map_dir:=/path/to/race_stack/stack_master/maps/berlin
+```
+
+The overlay turns off the 40 ms command-based steering prediction and reduces
+both the steering filter coefficient and understeer compensation gain. This
+addresses the saturated steering reversals seen before the first obstacle in
+the prior ROS runs. The 7.0 m/s cap and 0.12 m minimum wall margin were kept
+from the earlier candidate. The 1.5 m/s obstacle passing cap is inherited
+from the fast profile.
+
 ### Known limitations
 
 - With the default config (`recovery_enable: false`), a chicane of two obstacles about 1 m apart that forces opposite sides can leave the car stopped (`STOP`).
