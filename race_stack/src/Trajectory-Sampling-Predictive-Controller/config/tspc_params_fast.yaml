@@ -129,8 +129,8 @@ tspc_node:
     #   장애물 5개 시드 8개 x 3랩 무충돌 최고 16.6 s.
     #   avoid_speed 2.5 로 올리면 장애물 5개 13.6 s 지만 충돌 1/8 (충돌 우선이라 1.5 로 둠)
     speed_scale: 1.0
-    # Berlin 회피 진입 속도를 제한한 검증 설정.
-    max_speed: 6.0
+    # Berlin 오프라인 평가에서 시드 0–3 각각 10랩 무충돌을 확인한 속도 상한.
+    max_speed: 6.5
     tracker: "stanley"
     stanley_k: 3.0
     steer_filter_alpha: 1.0

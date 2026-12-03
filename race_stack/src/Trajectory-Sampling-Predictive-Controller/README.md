@@ -117,7 +117,7 @@ Each pose message runs this pipeline:
 
 | | `tspc_params.yaml` (default) | `tspc_params_fast.yaml` (experimental) |
 | --- | --- | --- |
-| Speed | `speed_scale 0.25` (max ~2.6 m/s) | raceline profile capped at 6.0 m/s, lateral accel ≤ 8 m/s² |
+| Speed | `speed_scale 0.25` (max ~2.6 m/s) | raceline profile capped at 6.5 m/s, lateral accel ≤ 8 m/s² |
 | Steering | Pure Pursuit | Stanley + delay compensation (0.04 s); Pure Pursuit while avoiding |
 | Avoidance speed | 1.5 m/s | 1.5 m/s, approached with a 4 m/s² slow-down curve |
 | Recovery mode | off | on |
@@ -146,15 +146,15 @@ simulator measured 6.56 m/s just before that collision. The switch limit alone
 did not resolve this case.
 
 To reproduce, add these arguments to the `race_eval.py` command below:
-`--seeds 1 --nobs 2 --laps 5 --obs-delay 2 --cmd-delay 1 --live --tmax 90`.
-Use `--set avoid_tracker_max_speed:=3.0` to reproduce the switch-limit trial.
+`--seeds 1 --laps 5 --tmax 90 --set max_speed:=12.0`. Add
+`--set avoid_tracker_max_speed:=3.0` to reproduce the switch-limit trial.
 
 ### Berlin approach-speed validation
 
 Both tested alternatives finished all five laps in all four seeds under the
 conditions above. The 6.0 m/s speed cap produced a lower best flying lap in
-each seed than the 5.0 m/s² lateral-acceleration cap, so the fast profile uses
-the 6.0 m/s speed cap and the original 8.0 m/s² lateral-acceleration cap.
+each seed than the 5.0 m/s² lateral-acceleration cap. This established the
+6.0 m/s baseline with the original 8.0 m/s² lateral-acceleration cap.
 
 | Seed | Original profile | 5.0 m/s² lateral cap | 6.0 m/s speed cap |
 | --- | --- | --- | --- |
@@ -176,7 +176,9 @@ wall contact came on the next lap, at map position (1.47 m, −16.42 m).
 
 In a separate ROS run with the same seed and obstacle count, the fast profile
 with `max_speed:=4.0` and `speed_ay_max:=5.5` finished all ten timed laps with
-zero hits. Its best lap was 16.71 s and its median was 18.06 s. Start the
+zero hits. Its best lap was 16.71 s and its median was 18.06 s. An RViz repeat
+with the same overrides hit an obstacle after eight clean laps. Raising only
+the cap to 5.0 m/s ended with a wall hit after six clean laps. Start the
 base system with `pose_source:=gt` and the race manager with `seed:=1` and
 `num_obstacles:=2`, then pass these overrides when starting the controller:
 
@@ -192,7 +194,26 @@ delay, 20 ms command delay and asynchronous scans. Both profiles finished ten
 laps. The 6.0 m/s cap finished with a 12.50 s best and 13.18 s median flying
 lap. The 7.5 m/s candidate with `speed_ay_max:=5.5`,
 `avoid_approach_decel:=3.3` and `avoid_speed:=1.7` took 13.30 s best and
-14.30 s median, so the offline fast profile keeps the 6.0 m/s cap.
+14.30 s median.
+
+### Berlin ten-lap speed-cap comparison
+
+Increasing only the cap from 6.0 to 6.5 m/s improved both the best and median
+flying laps on matched ten-lap runs in seeds 0 and 1. The 6.5 m/s cap finished
+ten consecutive collision-free laps in each tested seed under the same
+offline conditions, so the experimental fast profile now uses it.
+
+| Seed | 6.0 m/s best / median | 6.5 m/s best / median |
+| --- | --- | --- |
+| 0 | 12.74 / 13.22 s | 12.46 / 12.96 s |
+| 1 | 12.50 / 13.18 s | 12.16 / 13.10 s |
+| 2 | — | 11.92 / 12.76 s |
+| 3 | — | 12.16 / 12.50 s |
+
+Keep the passing speed at 1.5 m/s. Raising it alone to 1.9 m/s produced a wall
+collision on lap 7 of seed 1 at s = 16.0 m. Applying a 1.5 m/s² curvature cap
+to that higher passing speed completed ten laps in seeds 0 and 1, but its
+flying-lap medians (13.12 s and 13.14 s) were slower than the 6.5 m/s cap.
 
 ### Known limitations
 
@@ -208,7 +229,7 @@ lap. The 7.5 m/s candidate with `speed_ay_max:=5.5`,
 source /opt/ros/humble/setup.bash && source ~/forza_ws/race_stack/install/setup.bash
 cd tools
 python3 race_eval.py ../tspc_controller/tspc_controller/tspc_node.py ../config/tspc_params_fast.yaml \
-    --seeds 0-3 --nobs 2 --laps 5 --obs-delay 2 --cmd-delay 1 --live
+    --seeds 0-3 --nobs 2 --laps 10 --obs-delay 2 --cmd-delay 1 --live --tmax 240 --require-completion
 python3 offline_eval.py ../tspc_controller/tspc_controller/tspc_node.py ../config/tspc_params.yaml --seeds 0-9
 ```
 
