@@ -105,7 +105,10 @@ tspc_node:
     plan_w_offset: 1.0
     plan_w_slope: 2.0
     plan_w_clearance: 150.0
-    plan_w_consistency: 3.0
+    # 직전 계획 유지 비용을 가까운 구간에 강하게 건다 (가중치 x exp(-거리/decay)). 앞 장애물에 가려 있던
+    # 장애물이 조금씩 드러날 때마다 바로 앞에서 좌우가 뒤집혀 추종이 따라가지 못하던 것을 막는다
+    plan_w_consistency: 30.0
+    plan_consistency_decay: 2.0
 
     # ===== 회피 속도 / 복귀 =====
     # 회피/복귀 중 목표 속도 상한 [m/s] (레이스라인 속도보다 크게 올라가지 않음)

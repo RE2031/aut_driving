@@ -152,7 +152,6 @@ tspc_node:
     avoid_tight_speed: 1.0
     obstacle_detect_distance: 8.0
     clearance_speed_gain: 0.0
-    plan_consistency_decay: 100.0
     rejoin_heading_tolerance: 0.1
     path_kappa_smooth_points: 11
     speed_cmd_accel: 12.0
@@ -164,7 +163,10 @@ tspc_node:
     avoid_ay_max: 0.0
     replan_reset_distance: 0.0
     planner: dp
-    plan_w_consistency: 3.0
+    # 직전 계획 유지 비용을 가까운 구간에 강하게 건다 (가중치 x exp(-거리/decay)). 앞 장애물에 가려 있던
+    # 장애물이 조금씩 드러날 때마다 바로 앞에서 좌우가 뒤집혀 추종이 따라가지 못하던 것을 막는다
+    plan_w_consistency: 30.0
+    plan_consistency_decay: 2.0
     plan_w_offset: 1.0
     speed_dec_max: 7.0
     avoid_tracker: pp
