@@ -302,6 +302,14 @@ finished 20 clean laps and lowered the best flying lap from 24.02 s to
 23.62 s and the median from 26.74 s to 26.52 s. The 3.2 m/s cautious top speed
 still applies. The faster, 7.0 m/s ROS profile has its own validation above.
 
+With these overlays, `-p max_speed:=4.4` also finished 20 clean laps in the
+same offline scenario. The best and median flying laps were 21.72 s and
+25.34 s. The maximum clear-section command while still in AVOID was 3.03 m/s,
+above the 1.65 m/s cap applied near obstacles. With only the top speed raised
+to 5.4 m/s, the vehicle hit an obstacle on lap 3 while travelling at 0.45 m/s.
+Raising `avoid_min_clearance` to 0.10 m at 5.4 m/s produced 11 clean laps
+before obstacle contact on lap 12. These 5.4 m/s trials remain experimental.
+
 ### Known limitations
 
 - With the default config (`recovery_enable: false`), a chicane of two obstacles about 1 m apart that forces opposite sides can leave the car stopped (`STOP`).
