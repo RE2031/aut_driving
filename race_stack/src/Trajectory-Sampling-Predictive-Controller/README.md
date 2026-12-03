@@ -271,9 +271,15 @@ For wall-collision experiments, `wall_brake_decel` enables a mapped-wall speed
 limit based on the predicted vehicle footprint under the final steering
 command. It accounts for braking distance and command delay. `avoid_max_speed`
 optionally caps the entire AVOID mode, including the return to the raceline.
+Set `avoid_release_on_clear:=true` to release this cap once no obstacle remains
+ahead, the car is aligned, and recent valid LiDAR returns are available.
+Recovery, relaxed paths and infeasible plans retain the lower cap. The
+raceline, curvature and footprint speed limits still apply.
 With the wall limit active, `swept_lidar_brake` also checks LiDAR returns against
 the swept vehicle footprint using the scan-time pose. These checks are opt-in.
 The offline JSONL records the number of commands reduced by the footprint limit.
+It also reports `clear_avoidance_peak_mps` when a command exceeds the configured
+AVOID cap during a clear section.
 
 For dense obstacles in the Berlin ROS simulator, use
 `config/tspc_params_berlin_cautious.yaml` as the second parameter file in the
@@ -288,6 +294,13 @@ cautious settings finished 20 clean laps in seed 1501 with three obstacles.
 The best flying lap was 24.02 s (median 26.74 s). The earlier 4.4 m/s
 offline trial hit an obstacle on lap 3. The LiDAR option remains disabled
 in the ROS cautious overlay while its ROS validation is pending.
+
+To try the clear-section acceleration, add
+`--params-file config/tspc_params_berlin_clear_release.yaml` after the cautious
+overlay. In the same offline seed 1501 run with three obstacles, this setup
+finished 20 clean laps and lowered the best flying lap from 24.02 s to
+23.62 s and the median from 26.74 s to 26.52 s. The 3.2 m/s cautious top speed
+still applies. The faster, 7.0 m/s ROS profile has its own validation above.
 
 ### Known limitations
 

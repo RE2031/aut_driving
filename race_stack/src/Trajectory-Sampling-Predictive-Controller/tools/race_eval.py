@@ -91,6 +91,7 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
     obs_hist = deque(maxlen=obs_delay + 1)
     cmd_q = deque([(0.0, 0.0)] * cmd_delay)
     vmax = 0.0
+    clear_avoidance_peak = None
     dd = []
     jumps = []
     stop_t = [0.0, []]
@@ -124,6 +125,9 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
             node.pose_update(od)
             m = node.drive_pub.last
             cmd_q.append((m.drive.steering_angle, m.drive.speed))
+            avoid_max = getattr(node, 'avoid_max_speed', 0.0)
+            if node.mode == 'AVOID' and 0.0 < avoid_max < m.drive.speed:
+                clear_avoidance_peak = max(clear_avoidance_peak or 0.0, float(m.drive.speed))
             vmax = max(vmax, float(obs['linear_vels_x'][0]))
             if node.mode == 'STOP':
                 stop_t[0] += 0.02
@@ -188,7 +192,8 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
     return {'result': result, 'laps': lap_times, 'vmax': round(vmax, 2), 'fan': fan, 'drms': drms, 'jumps': jumps[:5], 'stop': round(stop_t[0], 2),
             'stops': [(a, round(b - a + 0.02, 2), c) for a, b, c in stop_t[1]][:8],
             'recipes': recipes, 'impact': impact, 'lap_mode_seconds': lap_mode_seconds,
-            'wall_brake_interventions': getattr(node, 'wall_brake_interventions', 0)}
+            'wall_brake_interventions': getattr(node, 'wall_brake_interventions', 0),
+            'clear_avoidance_peak_mps': clear_avoidance_peak}
 
 
 def main():

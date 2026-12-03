@@ -93,6 +93,7 @@ class MPCNode(Node):
         self.wall_brake_interventions = 0
         self.last_steer_update = time.monotonic()
         self.last_scan = None
+        self.last_scan_received_at = -math.inf
         self.use_real = self.get_parameter("real_environment").value
         self.map_filename = self.get_parameter("map_name").value
         self.map_dir = self.get_parameter("map_dir").value
@@ -310,6 +311,7 @@ class MPCNode(Node):
         self.cmd_decel = float(gp("speed_cmd_decel"))
         self.avoid_dec = float(gp("avoid_approach_decel"))
         self.avoid_max_speed = float(gp("avoid_max_speed"))
+        self.avoid_release_on_clear = bool(gp("avoid_release_on_clear"))
 
     def build_raceline_geometry(self):
         """레이스라인 누적거리, 접선/좌측 법선, 윈도우 크기를 미리 계산한다 (폐곡선 가정)."""
@@ -366,6 +368,7 @@ class MPCNode(Node):
     def lidar_callback(self, scan_msg):
         """ Store the latest LaserScan. """
         self.last_scan = scan_msg
+        self.last_scan_received_at = time.monotonic()
         self.scan_generation += 1
 
     def odometry_update(self, msg):
@@ -437,7 +440,7 @@ class MPCNode(Node):
         # ---------- 목표 속도 ----------
         v_race = win['v_race']
         v_lim = self.path_speed_limit(path)
-        avoid_cap = self.avoid_max_speed if self.mode == AVOID and self.avoid_max_speed > 0.0 else math.inf
+        avoid_cap = math.inf
         if self.mode == FOLLOW:
             v_target = min(v_race, v_lim)
         elif self.mode == AVOID:
@@ -448,6 +451,7 @@ class MPCNode(Node):
                 gap = max(float(np.min(ahead)) - 0.5 * self.settings.veh_length, 0.0)
             else:
                 gap = math.inf
+            avoid_cap = self.avoidance_speed_cap(gap, win['psi_err'])
             v_avoid = self.avoid_speed
             if self.avoid_curve_ay > 0.0 and ahead.size:
                 # 장애물이 급코너에 있으면 회피 속도를 그 곡률에 맞게 낮춘다 (헤어핀 ~1.7 m/s, 직선은 avoid_speed)
@@ -1173,6 +1177,18 @@ class MPCNode(Node):
         v_i = np.minimum(path['v_prof'], np.sqrt(ay / np.maximum(np.abs(kappa), 1e-4)))
         return float(np.min(np.sqrt(v_i ** 2 + 2.0 * self.dec_max * path['cum'])))
 
+    def avoidance_speed_cap(self, gap, heading_error):
+        """Restore the normal speed limits after a clear, aligned avoidance pass."""
+        if self.avoid_max_speed <= 0.0:
+            return math.inf
+        if (self.avoid_release_on_clear and gap == math.inf
+                and not self.plan_relaxed and not self.recovering and not self.plan_infeasible
+                and abs(heading_error) <= self.rejoin_heading_tol
+                and self.lidar_local.size > 0
+                and time.monotonic() - self.last_scan_received_at <= 0.15):
+            return math.inf
+        return self.avoid_max_speed
+
     def path_collides(self, path):
         """활성 경로의 앞쪽 (v*safety_check_time + 0.5 m) 이 LiDAR 점과 collision_radius 이내로 지나가는지."""
         pts = self.lidar_local
@@ -1475,6 +1491,7 @@ class MPCNode(Node):
         dp("speed_cmd_decel", 1000.0)
         dp("avoid_approach_decel", 1000.0)
         dp("avoid_max_speed", 0.0)
+        dp("avoid_release_on_clear", False)
 
     def show_waypoints(self):
         self.wpts_marker.points = []
