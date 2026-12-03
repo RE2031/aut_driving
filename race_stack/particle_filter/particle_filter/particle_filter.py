@@ -23,12 +23,14 @@
 # ros2 python
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 
 # libraries
 import numpy as np
 import range_libc
 import time
 from threading import Lock
+from collections import deque
 from particle_filter import utils as Utils
 
 # TF
@@ -92,6 +94,20 @@ class ParticleFiler(Node):
         self.declare_parameter('log_sensor_model', False)
         self.declare_parameter('scan_topic')
         self.declare_parameter('odometry_topic')
+        # True: 스캔마다 MCL 한 번, 이동량은 odom 기록을 스캔 시각에 맞춰 구하고 추정값에 스캔 시각을 찍는다.
+        # False: 원래 동작 (odom 메시지마다 갱신, 그때까지 받은 마지막 스캔 사용 -> 스캔과 이동량이 수십 ms 어긋남)
+        self.declare_parameter('update_on_scan', False)
+        # 스캔 사이 이동량: 'pose' = EKF 적분 위치의 차이(원래), 'twist' = EKF 속도 x 시간.
+        # EKF 적분 위치는 튀는데(stamp 간격이 벌어지거나 odom/IMU 노이즈) 속도는 안정적이다.
+        self.declare_parameter('motion_source', 'pose')
+        # 'twist' 적분에서 odom 메시지 한 구간에 쓰는 시간 상한 [s] (0 = 제한 없음). 시뮬레이터 stamp 는 벽시계라
+        # 처리가 밀려 간격이 수백 ms 로 벌어져도 물리는 약 30 ms 만 진행한다. 속도 x 간격은 이동량을 몇 배로 부풀려
+        # (헤어핀에서 0.72 s 간격 -> 1.9 m, 90° 예측) 입자가 퍼지고 heading 이 180° 뒤집힌 가설로 수렴했다.
+        self.declare_parameter('motion_dt_max', 0.0)
+        # scan/odom 구독을 best-effort(센서 QoS)로: 최신 샘플만 받고 밀린 메시지를 쌓지 않는다
+        self.declare_parameter('sensor_qos', False)
+        # N 초마다 갱신 횟수, 1회 계산 시간, 입력 나이 로그 (0 = 끔)
+        self.declare_parameter('timing_log_period', 0.0)
 
         # parameters
         self.ANGLE_STEP           = self.get_parameter('angle_step').value
@@ -121,6 +137,12 @@ class ParticleFiler(Node):
         self.MOTION_DISPERSION_Y_K     = float(self.get_parameter('motion_dispersion_y_per_m').value)
         self.MOTION_DISPERSION_THETA_K = float(self.get_parameter('motion_dispersion_theta_per_rad').value)
         self.LOG_SENSOR_MODEL = bool(self.get_parameter('log_sensor_model').value)
+        self.UPDATE_ON_SCAN = bool(self.get_parameter('update_on_scan').value)
+        self.MOTION_SOURCE = str(self.get_parameter('motion_source').value).lower()
+        self.MOTION_DT_MAX = float(self.get_parameter('motion_dt_max').value)
+        self.SENSOR_QOS = bool(self.get_parameter('sensor_qos').value)
+        self.TIMING_PERIOD = float(self.get_parameter('timing_log_period').value)
+        self.tm = {'n': 0, 'mcl': 0.0, 'total': 0.0, 'age': 0.0, 'age_max': 0.0, 't0': time.time()}
         
         # various data containers used in the MCL algorithm
         self.MAX_RANGE_PX = None
@@ -139,6 +161,9 @@ class ParticleFiler(Node):
         self.last_stamp = None
         self.first_sensor_update = True
         self.state_lock = Lock()
+        self.odom_hist = deque(maxlen=100)   # (t, x, y, theta, vx, vy, wz) odom 입력 기록
+        self.scan_odom_pose = None           # 마지막으로 쓴 스캔 시각의 odom 자세
+        self.last_scan_t = None              # 마지막으로 쓴 스캔의 stamp [s]
 
         # cache this to avoid memory allocation in motion model
         self.local_deltas = np.zeros((self.MAX_PARTICLES, 3))
@@ -181,16 +206,21 @@ class ParticleFiler(Node):
         self.pub_tf = TransformBroadcaster(self)
 
         # these topics are to receive data from the racecar
+        if self.SENSOR_QOS:
+            scan_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+            odom_qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
+        else:
+            scan_qos, odom_qos = 1, 1
         self.laser_sub = self.create_subscription(
             LaserScan,
             self.get_parameter('scan_topic').value,
             self.lidarCB,
-            1)
+            scan_qos)
         self.odom_sub = self.create_subscription(
             Odometry,
             self.get_parameter('odometry_topic').value,
             self.odomCB,
-            1)
+            odom_qos)
         self.pose_sub = self.create_subscription(
             PoseWithCovarianceStamped,
             '/initialpose',
@@ -364,6 +394,83 @@ class ParticleFiler(Node):
         self.downsampled_ranges = r
         self.lidar_initialized = True
 
+        if self.UPDATE_ON_SCAN:
+            # 스캔이 측정값이므로 MCL에 넣는 이동량은 정확히 스캔 시각에서 끝나야 한다
+            t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+            if self.last_scan_t is not None and t <= self.last_scan_t:
+                return   # 시뮬레이터가 같은 stamp 로 다시 보낸 스캔: 같은 측정으로 두 번 갱신하지 않는다
+            pose = self.odom_pose_at(t)
+            if pose is None:
+                return
+            if self.scan_odom_pose is not None:
+                if self.MOTION_SOURCE == 'twist':
+                    self.odometry_data = self.twist_motion(self.last_scan_t, t)
+                else:
+                    self.odometry_data = self.local_motion(self.scan_odom_pose, pose)
+                self.last_stamp = msg.header.stamp
+                self.odom_initialized = True
+            self.scan_odom_pose = pose
+            self.last_scan_t = t
+            self.update()
+
+    def twist_motion(self, t0, t1):
+        '''[t0, t1] 동안의 이동량을 odom 속도(vx, vy, yaw rate)로 적분 (t0 시각 차체 좌표).'''
+        dt = t1 - t0
+        if dt <= 0.0 or not self.odom_hist:
+            return np.zeros(3)
+        h = [r for r in self.odom_hist if t0 < r[0] <= t1]
+        if not h:   # 구간 안에 odom 메시지가 없으면 가장 최근 것
+            h = [self.odom_hist[-1]]
+        if self.MOTION_DT_MAX <= 0.0:
+            vx = float(np.mean([r[4] for r in h]))
+            vy = float(np.mean([r[5] for r in h]))
+            wz = float(np.mean([r[6] for r in h]))
+            dth = wz * dt
+            c, s_ = np.cos(0.5 * dth), np.sin(0.5 * dth)     # 중간 시점 heading
+            return np.array([(c * vx - s_ * vy) * dt, (s_ * vx + c * vy) * dt, dth])
+        # 구간을 odom 메시지 시각으로 나눠, 각 조각은 그 끝 메시지의 속도로 min(조각 길이, 상한)만큼 적분
+        x = y = th = 0.0
+        prev = t0
+        for k, r in enumerate(h):
+            end = t1 if k == len(h) - 1 else r[0]
+            seg = min(max(end - prev, 0.0), self.MOTION_DT_MAX)
+            prev = end
+            if seg <= 0.0:
+                continue
+            d = r[6] * seg
+            c, s_ = np.cos(th + 0.5 * d), np.sin(th + 0.5 * d)
+            x += (c * r[4] - s_ * r[5]) * seg
+            y += (s_ * r[4] + c * r[5]) * seg
+            th += d
+        return np.array([x, y, th])
+
+    @staticmethod
+    def local_motion(a, b):
+        '''자세 a에서 b까지의 이동량 (a 좌표계): [dx, dy, dtheta]'''
+        c, s = np.cos(a[2]), np.sin(a[2])
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        dth = np.arctan2(np.sin(b[2] - a[2]), np.cos(b[2] - a[2]))
+        return np.array([c * dx + s * dy, -s * dx + c * dy, dth])
+
+    def odom_pose_at(self, t):
+        '''시각 t의 odom 자세 (보간, 마지막 메시지 뒤로는 50 ms까지 외삽)'''
+        h = self.odom_hist
+        if len(h) < 2 or t < h[0][0]:
+            return None
+        if t >= h[-1][0]:
+            if t - h[-1][0] > 0.05:
+                return None
+            a, b = h[-2], h[-1]
+        else:
+            for i in range(len(h) - 1, 0, -1):
+                if h[i - 1][0] <= t:
+                    a, b = h[i - 1], h[i]
+                    break
+        dt = b[0] - a[0]
+        u = 0.0 if dt <= 1e-9 else (t - a[0]) / dt
+        dth = np.arctan2(np.sin(b[3] - a[3]), np.cos(b[3] - a[3]))
+        return np.array([a[1] + u * (b[1] - a[1]), a[2] + u * (b[2] - a[2]), a[3] + u * dth])
+
     def odomCB(self, msg):
         '''
         Store deltas between consecutive odometry messages in the coordinate space of the car.
@@ -377,6 +484,16 @@ class ParticleFiler(Node):
         orientation = Utils.quaternion_to_angle(msg.pose.pose.orientation)
         pose = np.array([position[0], position[1], orientation])
         self.current_speed = msg.twist.twist.linear.x
+
+        t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        tw = msg.twist.twist
+        if not self.odom_hist or t > self.odom_hist[-1][0]:
+            self.odom_hist.append((t, pose[0], pose[1], pose[2], tw.linear.x, tw.linear.y, tw.angular.z))
+        if self.UPDATE_ON_SCAN:
+            if self.last_pose is None:
+                self.get_logger().info('...Received first Odometry message')
+            self.last_pose = pose
+            return
 
         if isinstance(self.last_pose, np.ndarray):
             # changes in x,y,theta in local coordinate system of the car
@@ -724,8 +841,12 @@ class ParticleFiler(Node):
         self.particles = proposal_distribution
     
     def expected_pose(self):
-        # returns the expected value of the pose given the particle distribution
-        return np.dot(self.particles.transpose(), self.weights)
+        '''가중 평균 자세. heading은 원형 평균 (+179°와 -179° 입자의 산술 평균은 0°, 반대 방향이 된다)'''
+        w = self.weights
+        x = np.dot(self.particles[:, 0], w)
+        y = np.dot(self.particles[:, 1], w)
+        th = np.arctan2(np.dot(np.sin(self.particles[:, 2]), w), np.dot(np.cos(self.particles[:, 2]), w))
+        return np.array([x, y, th])
 
     def update(self):
         '''
@@ -742,6 +863,8 @@ class ParticleFiler(Node):
                 self.iters += 1
 
                 t1 = time.time()
+                st = self.last_stamp
+                age = (t1 - (st.sec + st.nanosec * 1e-9)) * 1e3 if st is not None else 0.0
                 observation = np.copy(self.downsampled_ranges).astype(np.float32)
                 action = np.copy(self.odometry_data)
                 self.odometry_data = np.zeros(3)
@@ -768,6 +891,25 @@ class ParticleFiler(Node):
                     pass
 
                 self.visualize()
+                self.note_timing(t1, t2, time.time(), age)
+
+    def note_timing(self, t1, t2, t3, age_ms):
+        '''진단: 초당 갱신 횟수, 1회 MCL/전체 시간, 시작 시 입력 나이'''
+        if self.TIMING_PERIOD <= 0.0:
+            return
+        tm = self.tm
+        tm['n'] += 1
+        tm['mcl'] += t2 - t1
+        tm['total'] += t3 - t1
+        tm['age'] += age_ms
+        tm['age_max'] = max(tm['age_max'], age_ms)
+        span = t3 - tm['t0']
+        if span >= self.TIMING_PERIOD:
+            n = tm['n']
+            self.get_logger().info(
+                f"timing: {n / span:.1f} updates/s | MCL {1e3 * tm['mcl'] / n:.1f} ms, "
+                f"total {1e3 * tm['total'] / n:.1f} ms | input age {tm['age'] / n:.0f} ms (max {tm['age_max']:.0f})")
+            self.tm = {'n': 0, 'mcl': 0.0, 'total': 0.0, 'age': 0.0, 'age_max': 0.0, 't0': t3}
 
 # import argparse
 # import sys

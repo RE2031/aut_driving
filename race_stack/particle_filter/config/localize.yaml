@@ -3,6 +3,16 @@ particle_filter:
     # topic names
     scan_topic: '/scan'
     odometry_topic: '/early_fusion/odom'
+    # 스캔마다 MCL 한 번, odom을 스캔 시각에 맞춰 보간 (False = odom 메시지마다 갱신)
+    update_on_scan: true
+    # 스캔 사이 이동량: 'twist' = EKF 속도 x 시간 (EKF 적분 위치는 stamp 간격이 벌어지면 튄다), 'pose' = 원래
+    motion_source: 'twist'
+    # 이동량 적분에서 odom 메시지 한 구간당 시간 상한 [s]. stamp 간격이 벌어져도 실제 물리 진행은 약 30 ms
+    motion_dt_max: 0.03
+    # scan/odom 구독을 best-effort로 (최신 샘플만). 이 PC에서는 시뮬레이터가 조금 느려져 끔
+    sensor_qos: false
+    # 2 s마다 갱신 횟수·계산 시간·입력 나이 로그 (0 = 끔)
+    timing_log_period: 2.0
     # range data downsampling
     angle_step: 9
     max_particles: 3000
@@ -11,6 +21,8 @@ particle_filter:
     viz: 1
     max_viz_particles: 60
     # ray marching method
+    # 'rm' = 광선 진행. 'glt'(미리 계산한 거리 표, 약 350 MB)는 pf 1회 계산을 33 -> 5-10 ms로 줄이지만,
+    # 이 PC에서는 시뮬레이터가 느려졌다 (EKF 주기 약 25% 감소, dev_notes 2026-12-04 pf 노트 참고)
     range_method: 'rm'
     theta_discretization: 112
     # range data filtering
