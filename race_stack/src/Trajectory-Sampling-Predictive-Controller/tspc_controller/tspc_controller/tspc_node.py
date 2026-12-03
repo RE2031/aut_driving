@@ -305,10 +305,29 @@ class MPCNode(Node):
         self.w_slope = float(gp("plan_w_slope"))
         self.w_clear = float(gp("plan_w_clearance"))
         self.w_prev = float(gp("plan_w_consistency"))
+        # 통과 쪽 고정: 앞 commit 거리(plan_commit_min + plan_commit_time * v) 안에서는 직전 계획이 지나가던
+        # 장애물 사이 틈 밖으로 계획을 바꾸지 않는다 (막판 좌우 뒤집힘 방지). 0 이면 끔
+        self.commit_time = float(gp("plan_commit_time"))
+        self.commit_min = float(gp("plan_commit_min"))
+        # 고정한 쪽이 막혀 어쩔 수 없이 바꿀 때의 속도 상한 [m/s]
+        self.flip_speed = float(gp("plan_flip_speed"))
+        # 커브 안쪽 경계 여유 증가 [m per 1/m] (곡률 1 이면 이 값만큼 더)
+        self.edge_curv_gain = float(gp("track_edge_curvature_gain"))
+        # 경로 곡률 속도 한계에 곡률 절댓값 평균을 쓸지 (S 자 회피 경로의 곡률 상쇄 방지)
+        self.speed_abs_kappa = bool(gp("path_speed_abs_kappa"))
+        # 장애물 여유를 레이스라인 곡률에 비례해 늘림 [m per 1/m] (헤어핀 곡률 1 이면 이 값만큼 더)
+        self.obs_curv_gain = float(gp("obstacle_clearance_curvature_gain"))
+        # PP 에도 측정 요레이트 기반 지연 예측을 적용 (회피 중 추종 지연 보상)
+        self.pp_predict = bool(gp("pp_use_prediction"))
+        # PP 예측 시간 [s]. 0 이면 steer_lookahead_time + pose_latency_time
+        self.pp_pred_t = float(gp("pp_prediction_time"))
+        self.plan_flipped = False
         self.prev_decay = max(float(gp("plan_consistency_decay")), 0.1)
         self.clear_speed_gain = float(gp("clearance_speed_gain"))
         self.follow_clearance = float(gp("follow_ignore_clearance"))
         self.avoid_curve_ay = float(gp("avoid_curve_lat_accel"))
+        # 곡률을 볼 범위: 장애물 앞 1 m ~ 뒤 avoid_curve_ahead [m] (헤어핀 입구 장애물이 헤어핀 곡률을 보게)
+        self.avoid_curve_ahead = float(gp("avoid_curve_ahead"))
         hg = float(gp("clearance_speed_gain_hard"))
         self.clear_speed_gain_hard = self.clear_speed_gain if hg < 0.0 else hg
         self.stop_after = max(int(gp("plan_stop_after_infeasible")), 1)
@@ -341,6 +360,16 @@ class MPCNode(Node):
         self.cmd_accel = float(gp("speed_cmd_accel"))
         self.cmd_decel = float(gp("speed_cmd_decel"))
         self.avoid_dec = float(gp("avoid_approach_decel"))
+        # 가시거리 속도 제한: LiDAR 로 실제 보이는 트랙 길이 안에서 감속할 수 있는 속도로 제한 (0 = 끔)
+        # 헤어핀 모퉁이 / 앞 장애물 뒤처럼 가려진 곳에 숨은 장애물을 늦게 보고 고속으로 들어가는 것 방지
+        self.sight_decel = float(gp("sight_speed_decel"))
+        self.sight_min_speed = float(gp("sight_min_speed"))
+        self.sight_margin = float(gp("sight_margin"))
+        self.sight_tol = float(gp("sight_tolerance"))
+        self.sight_frac = float(gp("sight_visible_fraction"))
+        self.sight_dist = math.inf
+        # true: 장애물 회피 중에만 적용 (장애물 없는 랩은 그대로)
+        self.sight_avoid_only = bool(gp("sight_avoid_only"))
 
     def build_raceline_geometry(self):
         """레이스라인 누적거리, 접선/좌측 법선, 윈도우 크기를 미리 계산한다 (폐곡선 가정)."""
@@ -520,17 +549,26 @@ class MPCNode(Node):
             if self.avoid_curve_ay > 0.0 and ahead.size:
                 # 장애물이 급코너에 있으면 회피 속도를 그 곡률에 맞게 낮춘다 (헤어핀 ~1.7 m/s, 직선은 avoid_speed)
                 s_o = float(np.min(ahead))
-                m = (win['s'] >= s_o - 1.0) & (win['s'] <= s_o + 1.5)
+                m = (win['s'] >= s_o - 1.0) & (win['s'] <= s_o + self.avoid_curve_ahead)
                 k_o = float(np.max(np.abs(win['kappa'][m]))) if np.any(m) else 0.0
-                v_avoid = min(v_avoid, max(math.sqrt(self.avoid_curve_ay / max(k_o, 1e-3)), self.tight_speed))
+                # 하한은 min_speed (예전엔 avoid_tight_speed 라서 tight 를 올리면 헤어핀에서도 그 속도로 들어갔다)
+                v_avoid = min(v_avoid, max(math.sqrt(self.avoid_curve_ay / max(k_o, 1e-3)), self.settings.min_speed))
             v_av = math.sqrt(v_avoid ** 2 + 2.0 * self.avoid_dec * gap) if math.isfinite(gap) else math.inf
             v_target = min(v_race, v_av, v_lim)
             if self.plan_min_clear < self.clear or self.plan_relaxed:
                 v_target = min(v_target, self.tight_speed)
         else:
             v_target = 0.0
+        if self.sight_decel > 0.0 and (self.mode == AVOID or (not self.sight_avoid_only and self.mode != STOP)):
+            self.sight_dist = self.sight_distance(win)
+            if math.isfinite(self.sight_dist):
+                v_sight = math.sqrt(self.sight_min_speed ** 2
+                                    + 2.0 * self.sight_decel * max(self.sight_dist - self.sight_margin, 0.0))
+                v_target = min(v_target, v_sight)
         if self.recovering and self.mode != STOP:
             v_target = min(v_target, self.recover_speed)
+        if self.plan_flipped and self.mode != STOP:
+            v_target = min(v_target, self.flip_speed)
         if self.offline_speed > 0.0 and self.mode != STOP:
             # 현재 따라가는 경로(회피 경로 포함)에서 크게 벗어나 있으면(출발 위치, 회피 중 밀림 등)
             # 붙을 때까지 속도 제한. 고속으로 복귀하면 반대편으로 넘어가 벽에 닿는다.
@@ -752,6 +790,44 @@ class MPCNode(Node):
         a = angles[sel]
         self.lidar_local = np.stack([r * np.cos(a) + self.lidar_x_offset, r * np.sin(a)], axis=1)
 
+    def sight_distance(self, win):
+        """
+        레이스라인을 따라 LiDAR 로 실제 보이는 거리 [m] (ego 기준 s). 다 보이면 inf.
+        각 s 단면에서 트랙 폭 방향으로 점을 찍고, 빔이 그 점까지 닿으면(가려지지 않으면) 보이는 점.
+        단면의 sight_visible_fraction 이상이 보이면 알려진 구간으로 보고, 처음 모르는 단면까지가 가시거리.
+        """
+        scan = self.last_scan
+        if scan is None or not len(scan.ranges):
+            return math.inf
+        ss = win['s']
+        sel = np.nonzero((ss > 0.3) & (ss < self.detect_distance))[0]
+        if sel.size == 0:
+            return math.inf
+        sel = sel[::2]                                   # 약 0.2 m 간격
+        u = np.linspace(0.0, 1.0, 9)                     # 단면 폭 방향 9점
+        dl = np.maximum(win['dl'][sel] - 0.15, 0.0)
+        dr = np.maximum(win['dr'][sel] - 0.15, 0.0)
+        d = -dr[:, None] + (dl + dr)[:, None] * u[None, :]                  # (S, 9)
+        P = win['xy'][sel][:, None, :] + d[:, :, None] * win['nrm'][sel][:, None, :]
+        c, sn = math.cos(self.current_yaw), math.sin(self.current_yaw)
+        ox = self.current_x + self.lidar_x_offset * c
+        oy = self.current_y + self.lidar_x_offset * sn
+        dx, dy = P[..., 0] - ox, P[..., 1] - oy
+        lx, ly = c * dx + sn * dy, -sn * dx + c * dy
+        dist = np.hypot(lx, ly)
+        bearing = np.arctan2(ly, lx)
+        ranges = np.asarray(scan.ranges, dtype=float)
+        ranges = np.where(np.isfinite(ranges), ranges, float(scan.range_max) if scan.range_max > 0 else 30.0)
+        idx = np.round((bearing - scan.angle_min) / scan.angle_increment).astype(int)
+        in_fov = (idx >= 0) & (idx < ranges.size)
+        r = ranges[np.clip(idx, 0, ranges.size - 1)]
+        visible = in_fov & (r >= dist - self.sight_tol)
+        known = visible.mean(axis=1) >= self.sight_frac
+        bad = np.nonzero(~known)[0]
+        if bad.size == 0:
+            return math.inf
+        return float(ss[sel[bad[0]]])
+
     def pose_at(self, t):
         """
         타임스탬프 t 시점의 자세 (x, y, yaw). pose 이력을 보간하고, 최신보다 늦으면 최대 50 ms 까지 외삽.
@@ -910,6 +986,11 @@ class MPCNode(Node):
         dr = np.interp(st, s_win, win['dr'])
         room_l = dl[:, None] - vh - dg[None, :]               # 차 왼쪽 가장자리 ~ 왼쪽 경계
         room_r = dr[:, None] - vh + dg[None, :]
+        if self.edge_curv_gain > 0.0:
+            # 급커브 안쪽은 차체가 안쪽을 쓸고 지나가고 추종도 안쪽으로 파고드므로 여유를 곡률에 비례해 늘린다
+            kap = np.interp(st, s_win, win['kappa'])
+            room_l = room_l - (self.edge_curv_gain * np.maximum(kap, 0.0))[:, None]
+            room_r = room_r - (self.edge_curv_gain * np.maximum(-kap, 0.0))[:, None]
         room = np.minimum(room_l, room_r)
         if self.wall_dist is not None:
             # 맵의 실제 벽까지 거리로도 제한 (d_left/d_right 가 실제 벽과 어긋난 구간 대비)
@@ -944,10 +1025,17 @@ class MPCNode(Node):
             return cm
 
         clear_map = make_clear_map(0.5 * self.settings.veh_length + self.s_margin, self.obs_depth)
+        if self.obs_curv_gain > 0.0:
+            # 급커브에서는 차체가 경로에 대해 비스듬히 돌아 모서리가 장애물 쪽으로 더 나가고 추종 오차도 커진다.
+            # 장애물 여유를 곡률에 비례해 늘린 것과 같게 하려고 clear_map 을 그만큼 줄인다 (hard/soft 모두 적용)
+            kap_o = np.abs(np.interp(st, s_win, win['kappa']))
+            clear_map = clear_map - (self.obs_curv_gain * kap_o)[:, None]
         if obs['s'].size:
             node_cost = node_cost + self.w_clear * np.maximum(clear_soft - clear_map, 0.0) ** 2
 
         # --- 직전 계획과의 일관성 (좌/우 선택이 매 주기 바뀌지 않도록) ---
+        valid = np.zeros(N, dtype=bool)
+        prev_k = np.zeros(N)
         if self.plan_s_g is not None:
             prev_rel = self.ahead_of(self.plan_s_g, win['s_ego_g'])
             order = np.argsort(prev_rel)
@@ -958,6 +1046,28 @@ class MPCNode(Node):
             # 가까운 구간일수록 직전 계획을 유지 (먼 구간은 새로 보인 정보로 좌/우를 바꿀 수 있게)
             w = self.w_prev * valid * np.exp(-st / self.prev_decay)
             node_cost = node_cost + w[:, None] * (dg[None, :] - prev_k[:, None]) ** 2
+
+        # --- 통과 쪽 고정 마스크 ---
+        commit_block = None
+        if self.commit_time > 0.0 and self.plan_s_g is not None and obs['s'].size:
+            c_dist = self.commit_min + self.commit_time * max(self.current_speed, 0.0)
+            lo_s = obs['s'] - (0.5 * self.settings.veh_length + self.s_margin)
+            hi_s = obs['s'] + 0.5 * self.settings.veh_length + self.s_margin + self.obs_depth
+            for k in range(1, N):
+                if st[k] > c_dist or not valid[k]:
+                    continue
+                m = (st[k] >= lo_s) & (st[k] <= hi_s)
+                if not np.any(m):
+                    continue
+                pd_k = prev_k[k]
+                od = np.sort(obs['d'][m])
+                lower = od[od < pd_k]
+                upper = od[od > pd_k]
+                g_lo = lower[-1] if lower.size else -np.inf
+                g_hi = upper[0] if upper.size else np.inf
+                if commit_block is None:
+                    commit_block = np.zeros((N, D), dtype=bool)
+                commit_block[k] = (dg <= g_lo) | (dg >= g_hi)
 
         slope0 = math.tan(float(np.clip(win['psi_err'], -0.8, 0.8)))
         d0 = float(np.clip(d_ego, dg[0], dg[-1]))
@@ -973,10 +1083,12 @@ class MPCNode(Node):
                     d0 = float(np.clip(dp0, dg[0], dg[-1]))
                     slope0 = float(np.interp(0.0, pr, np.gradient(pd, pr)))
 
-        def solve(min_clear, edge_min, max_slope, cm=None):
+        def solve(min_clear, edge_min, max_slope, cm=None, extra=None):
             """hard 제약(최소 여유, 최대 횡기울기)을 주고 DP 를 푼다. 해가 없으면 None."""
             cm = clear_map if cm is None else cm
             blocked = (room < edge_min) | (cm < min_clear)
+            if extra is not None:
+                blocked = blocked | extra
             blocked[0] = False          # 현재 위치 station 은 제약하지 않는다 (이미 그 자리에 있음)
             nc = np.where(blocked, np.inf, node_cost)
             step = dg[None, :] - dg[:, None]                    # i -> j
@@ -1028,9 +1140,21 @@ class MPCNode(Node):
                 if np.isfinite(costs[b]):
                     sol = (cands[b], blocked)
                     used_lattice = True
+        self.plan_flipped = False
+        if sol is None and commit_block is not None:
+            # 고정한 쪽으로 먼저 푼다 (공칭 -> 완화). 둘 다 없으면 아래에서 고정 없이 풀고 저속으로 바꾼다
+            sol = solve(self.min_clear + hard_extra, self.edge_min + hard_extra, self.max_slope, extra=commit_block)
+            if sol is None:
+                sol = solve(self.min_clear * self.relax_factor + hard_extra,
+                            self.edge_min * self.relax_factor + hard_extra,
+                            self.max_slope * self.relax_slope, extra=commit_block)
+                if sol is not None:
+                    self.plan_relaxed = True
+            self.plan_flipped = sol is None
+        relaxed_by_commit = sol is not None and commit_block is not None and self.plan_relaxed
         if sol is None:
             sol = solve(self.min_clear + hard_extra, self.edge_min + hard_extra, self.max_slope)
-        self.plan_relaxed = False
+        self.plan_relaxed = relaxed_by_commit
         if sol is None:
             # 좁은 시케인 등: 최소 여유를 줄이고 더 급한 횡이동을 허용해 다시 시도 (저속 통과)
             sol = solve(self.min_clear * self.relax_factor + hard_extra, self.edge_min * self.relax_factor + hard_extra,
@@ -1213,7 +1337,17 @@ class MPCNode(Node):
         """
         if self.ay_max <= 0.0:
             return math.inf
-        _, kappa = self.path_heading_curvature(path)
+        if self.speed_abs_kappa:
+            # 곡률 절댓값을 평균: 1 m 시케인처럼 좌우로 바로 꺾는 경로는 부호 있는 평균이면 +/- 가 상쇄돼 0 이 된다
+            if 'kappa_abs' not in path:
+                psi, _ = self.path_heading_curvature(path)
+                ds = np.maximum(np.gradient(path['cum']), 1e-3)
+                k_raw = np.abs(np.gradient(psi) / ds)
+                w = self.kappa_smooth
+                path['kappa_abs'] = np.convolve(np.pad(k_raw, w // 2, mode='edge'), np.ones(w) / w, mode='valid')
+            kappa = path['kappa_abs']
+        else:
+            _, kappa = self.path_heading_curvature(path)
         ay = self.ay_max
         if self.mode == AVOID and self.avoid_ay_max > 0.0:
             ay = min(ay, self.avoid_ay_max)
@@ -1272,11 +1406,28 @@ class MPCNode(Node):
 
     def pure_pursuit_steer(self, path, lookahead):
         """경로 위 lookahead 거리 앞의 점을 향하는 Pure Pursuit 조향각 (기준점: 뒤축)."""
-        cy, sy = math.cos(self.current_yaw), math.sin(self.current_yaw)
-        # 조향 지연 보상: steer_lookahead_time 뒤의 위치(현재 헤딩 기준 직진 가정)에서 계산
-        adv = max(self.current_speed, 0.0) * self.steer_lookahead_t
-        rx = self.current_x + (adv - self.rear_axle_offset) * cy
-        ry = self.current_y + (adv - self.rear_axle_offset) * sy
+        if self.pp_predict:
+            # Stanley 와 같은 지연 보상: (steer_lookahead_time + pose_latency_time) 뒤 자세를 요레이트로 예측
+            v = max(self.current_speed, 0.0)
+            t = self.pp_pred_t if self.pp_pred_t > 0.0 else self.steer_lookahead_t + self.pose_latency_t
+            if self.yaw_rate_measured and self.current_yaw_rate is not None:
+                r = self.current_yaw_rate
+            else:
+                r = v * math.tan(self.prev_steer) / self.settings.wheelbase
+            yaw_p = self.current_yaw + r * t
+            px = self.current_x + v * t * math.cos(self.current_yaw + 0.5 * r * t)
+            py = self.current_y + v * t * math.sin(self.current_yaw + 0.5 * r * t)
+            cy, sy = math.cos(yaw_p), math.sin(yaw_p)
+            rx = px - self.rear_axle_offset * cy
+            ry = py - self.rear_axle_offset * sy
+            ref_yaw = yaw_p
+        else:
+            cy, sy = math.cos(self.current_yaw), math.sin(self.current_yaw)
+            # 조향 지연 보상: steer_lookahead_time 뒤의 위치(현재 헤딩 기준 직진 가정)에서 계산
+            adv = max(self.current_speed, 0.0) * self.steer_lookahead_t
+            rx = self.current_x + (adv - self.rear_axle_offset) * cy
+            ry = self.current_y + (adv - self.rear_axle_offset) * sy
+            ref_yaw = self.current_yaw
         # 뒤축 기준 거리로 목표점을 찾는다 (경로 시작점은 차량 근처)
         d = np.hypot(path['x'] - rx, path['y'] - ry)
         ahead = (path['x'] - rx) * cy + (path['y'] - ry) * sy > 0.0
@@ -1285,7 +1436,7 @@ class MPCNode(Node):
         dx = path['x'][j] - rx
         dy = path['y'][j] - ry
         ld = max(math.hypot(dx, dy), 0.1)
-        alpha = self.normalize_angle(math.atan2(dy, dx) - self.current_yaw)
+        alpha = self.normalize_angle(math.atan2(dy, dx) - ref_yaw)
         steer = math.atan2(2.0 * self.settings.wheelbase * math.sin(alpha), ld)
         return float(np.clip(steer, self.settings.min_steer, self.settings.max_steer))
 
@@ -1503,10 +1654,19 @@ class MPCNode(Node):
         dp("plan_w_slope", 2.0)
         dp("plan_w_clearance", 150.0)
         dp("plan_w_consistency", 3.0)
+        dp("plan_commit_time", 0.0)
+        dp("plan_commit_min", 1.0)
+        dp("plan_flip_speed", 1.0)
+        dp("track_edge_curvature_gain", 0.0)
+        dp("path_speed_abs_kappa", False)
+        dp("obstacle_clearance_curvature_gain", 0.0)
+        dp("pp_use_prediction", False)
+        dp("pp_prediction_time", 0.0)
         dp("plan_consistency_decay", 100.0)
         dp("clearance_speed_gain", 0.0)
         dp("follow_ignore_clearance", 0.0)
         dp("avoid_curve_lat_accel", 0.0)
+        dp("avoid_curve_ahead", 1.5)
         dp("clearance_speed_gain_hard", -1.0)
         dp("plan_stop_after_infeasible", 2)
         dp("recovery_enable", False)
@@ -1537,6 +1697,12 @@ class MPCNode(Node):
         dp("speed_cmd_accel", 100.0)
         dp("speed_cmd_decel", 1000.0)
         dp("avoid_approach_decel", 1000.0)
+        dp("sight_speed_decel", 0.0)
+        dp("sight_min_speed", 2.0)
+        dp("sight_margin", 0.5)
+        dp("sight_tolerance", 0.3)
+        dp("sight_visible_fraction", 0.5)
+        dp("sight_avoid_only", True)
 
     def show_waypoints(self):
         self.wpts_marker.points = []
