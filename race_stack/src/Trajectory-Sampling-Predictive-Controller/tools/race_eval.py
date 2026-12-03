@@ -187,7 +187,8 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
     drms = round(float(np.sqrt(np.mean(np.square(dd)))), 3) if dd else None
     return {'result': result, 'laps': lap_times, 'vmax': round(vmax, 2), 'fan': fan, 'drms': drms, 'jumps': jumps[:5], 'stop': round(stop_t[0], 2),
             'stops': [(a, round(b - a + 0.02, 2), c) for a, b, c in stop_t[1]][:8],
-            'recipes': recipes, 'impact': impact, 'lap_mode_seconds': lap_mode_seconds}
+            'recipes': recipes, 'impact': impact, 'lap_mode_seconds': lap_mode_seconds,
+            'wall_brake_interventions': getattr(node, 'wall_brake_interventions', 0)}
 
 
 def main():

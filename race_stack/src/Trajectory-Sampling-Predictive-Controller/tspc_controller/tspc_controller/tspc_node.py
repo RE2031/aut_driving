@@ -90,6 +90,7 @@ class MPCNode(Node):
         self.settings = MPCSettings(self)
         self.load_avoidance_parameters()
         self.prev_steer = 0.0
+        self.wall_brake_interventions = 0
         self.last_steer_update = time.monotonic()
         self.last_scan = None
         self.use_real = self.get_parameter("real_environment").value
@@ -247,6 +248,7 @@ class MPCNode(Node):
         self.mem_time = float(gp("obstacle_memory_time"))
         self.use_map_filter = bool(gp("use_map_wall_filter"))
         self.map_wall_margin = float(gp("map_wall_margin"))
+        self.wall_brake_decel = max(0.0, float(gp("wall_brake_decel")))
         self.obs_depth = float(gp("obstacle_assumed_depth"))
 
         # 차체 가장자리 ~ 장애물 점 사이 간격: 최소(hard) / 원하는(soft) 값
@@ -306,6 +308,7 @@ class MPCNode(Node):
         self.cmd_accel = float(gp("speed_cmd_accel"))
         self.cmd_decel = float(gp("speed_cmd_decel"))
         self.avoid_dec = float(gp("avoid_approach_decel"))
+        self.avoid_max_speed = float(gp("avoid_max_speed"))
 
     def build_raceline_geometry(self):
         """레이스라인 누적거리, 접선/좌측 법선, 윈도우 크기를 미리 계산한다 (폐곡선 가정)."""
@@ -433,6 +436,7 @@ class MPCNode(Node):
         # ---------- 목표 속도 ----------
         v_race = win['v_race']
         v_lim = self.path_speed_limit(path)
+        avoid_cap = self.avoid_max_speed if self.mode == AVOID and self.avoid_max_speed > 0.0 else math.inf
         if self.mode == FOLLOW:
             v_target = min(v_race, v_lim)
         elif self.mode == AVOID:
@@ -451,7 +455,7 @@ class MPCNode(Node):
                 k_o = float(np.max(np.abs(win['kappa'][m]))) if np.any(m) else 0.0
                 v_avoid = min(v_avoid, max(math.sqrt(self.avoid_curve_ay / max(k_o, 1e-3)), self.tight_speed))
             v_av = math.sqrt(v_avoid ** 2 + 2.0 * self.avoid_dec * gap) if math.isfinite(gap) else math.inf
-            v_target = min(v_race, v_av, v_lim)
+            v_target = min(v_race, v_av, v_lim, avoid_cap)
             if self.plan_min_clear < self.clear or self.plan_relaxed:
                 v_target = min(v_target, self.tight_speed)
         else:
@@ -473,7 +477,7 @@ class MPCNode(Node):
         v_target = min(v_target, max(self.prev_speed_cmd, self.current_speed) + self.cmd_accel * dt_cmd)
         if self.mode != STOP:
             v_target = max(v_target, self.prev_speed_cmd - self.cmd_decel * dt_cmd)
-        speed_cmd = v_target
+        speed_cmd = min(v_target, avoid_cap)
         if self.mode == STOP:
             steer_cmd = self.path_steer
             speed_cmd = 0.0
@@ -495,6 +499,10 @@ class MPCNode(Node):
         max_steer_delta = self.settings.max_steer_rate * elapsed
         steer_cmd = float(np.clip(steer_cmd, self.prev_steer - max_steer_delta,
                                   self.prev_steer + max_steer_delta))
+        if self.wall_brake_decel > 0.0 and self.wall_dist is not None and speed_cmd > 0.0:
+            capped = self.wall_limited_speed(steer_cmd, speed_cmd)
+            self.wall_brake_interventions += int(capped < speed_cmd)
+            speed_cmd = capped
         self.prev_steer = steer_cmd
         self.last_steer_update = now
 
@@ -511,7 +519,7 @@ class MPCNode(Node):
             self.get_logger().info(
                 f"mode={self.mode} v_race={v_race:.2f} v_odom={self.current_speed:.2f} "
                 f"v_cmd={speed_cmd:.2f} steer={steer_cmd:.3f} d_ego={win['d_ego']:.2f} "
-                f"obs_pts={obs['s'].size}")
+                f"obs_pts={obs['s'].size} wall_brakes={self.wall_brake_interventions}")
 
         self.show_predicted_paths(global_paths, best_idx)
         self.show_obstacles(win, obs)
@@ -593,7 +601,7 @@ class MPCNode(Node):
         (스폰 장애물은 맵에 없으므로 그대로 남는다.) 시뮬레이터처럼 <map>_orig.yaml 이 있으면 우선 사용.
         """
         self.wall_dist = None
-        if not self.use_map_filter:
+        if not self.use_map_filter and self.wall_brake_decel <= 0.0:
             return
         try:
             from PIL import Image
@@ -613,6 +621,11 @@ class MPCNode(Node):
             self.wall_dist = distance_transform_edt(~occupied) * res
             self.map_res = res
             self.map_origin = (float(info['origin'][0]), float(info['origin'][1]))
+            # Cover the body rectangle with overlapping disks along its centerline.
+            self.wall_body_offsets = np.linspace(-0.5 * self.settings.veh_length,
+                                                 0.5 * self.settings.veh_length, 7)
+            half_spacing = 0.5 * (self.wall_body_offsets[1] - self.wall_body_offsets[0])
+            self.wall_body_radius = math.hypot(0.5 * self.settings.veh_width, half_spacing)
             self.get_logger().info(
                 f"Map wall filter enabled ({yaml_path}, margin {self.map_wall_margin:.2f} m)")
         except Exception as exc:  # noqa: BLE001 - 맵이 없어도 노드는 동작해야 한다
@@ -631,9 +644,41 @@ class MPCNode(Node):
 
     def near_map_wall(self, P):
         """전역 좌표 점들이 맵 벽에서 map_wall_margin 이내(또는 맵 밖)인지."""
-        if self.wall_dist is None:
+        if not self.use_map_filter or self.wall_dist is None:
             return np.zeros(P.shape[0], dtype=bool)
         return self.map_wall_distance(P) < self.map_wall_margin
+
+    def wall_limited_speed(self, steer, speed):
+        """Brake for the swept body under the actual, rate-limited steering command."""
+        control_delay = 0.12
+        decel = self.wall_brake_decel
+        reference_speed = max(self.current_speed, speed)
+        # Limit constant-steering extrapolation to the near field, where it is credible.
+        distance = min(1.25, reference_speed * control_delay + reference_speed ** 2 / (2.0 * decel))
+        if distance <= 0.0:
+            return speed
+        arc = np.linspace(0.0, distance, math.ceil(distance / self.map_res) + 1)
+        curvature = math.tan(steer) / self.settings.wheelbase
+        turn = curvature * arc
+        # Midpoint heading gives the arc chord direction, including straight motion.
+        chord = arc * np.sinc(turn / (2.0 * math.pi))
+        center_heading = self.current_yaw + 0.5 * turn
+        heading = self.current_yaw + turn
+        x = self.current_x + chord * np.cos(center_heading)
+        y = self.current_y + chord * np.sin(center_heading)
+        px = x[:, None] + np.cos(heading[:, None]) * self.wall_body_offsets
+        py = y[:, None] + np.sin(heading[:, None]) * self.wall_body_offsets
+        clearance = self.map_wall_distance(np.column_stack((px.ravel(), py.ravel())))
+        clearance = clearance.reshape(px.shape).min(axis=1)
+        boundary = self.wall_body_radius + self.map_res / math.sqrt(2.0)
+        # If the current pose is already in the margin, allow motion that maintains
+        # or increases clearance. This avoids trapping a car parallel to the wall.
+        blocked = np.flatnonzero(clearance[1:] < min(boundary, clearance[0]))
+        if blocked.size == 0:
+            return speed
+        available = arc[blocked[0]]
+        reaction = decel * control_delay
+        return min(speed, math.sqrt(reaction * reaction + 2.0 * decel * available) - reaction)
 
     def update_lidar_points(self):
         """최신 스캔을 ego 좌표계 (x 전방, y 좌측) 점들로 변환한다."""
@@ -1364,6 +1409,7 @@ class MPCNode(Node):
         dp("track_wall_margin", 0.15)
         dp("use_map_wall_filter", True)
         dp("map_wall_margin", 0.12)
+        dp("wall_brake_decel", 0.0)
 
         # DP 경로 계획
         dp("avoid_clearance", 0.20)
@@ -1406,6 +1452,7 @@ class MPCNode(Node):
         dp("speed_cmd_accel", 100.0)
         dp("speed_cmd_decel", 1000.0)
         dp("avoid_approach_decel", 1000.0)
+        dp("avoid_max_speed", 0.0)
 
     def show_waypoints(self):
         self.wpts_marker.points = []

@@ -267,6 +267,13 @@ The three-obstacle pass in seed 42 recorded a 12.44 s best and 14.68 s median.
 All six incomplete trials ended with wall contacts. The five-obstacle trial
 in seed 42 placed only four obstacles on lap 8.
 
+For wall-collision experiments, `wall_brake_decel` enables a mapped-wall speed
+limit based on the predicted vehicle footprint under the final steering
+command. It accounts for braking distance and command delay. `avoid_max_speed`
+optionally caps the entire AVOID mode, including the return to the raceline.
+Both parameters default to zero. The offline JSONL records the number of
+commands reduced by the wall limit.
+
 ### Known limitations
 
 - With the default config (`recovery_enable: false`), a chicane of two obstacles about 1 m apart that forces opposite sides can leave the car stopped (`STOP`).
