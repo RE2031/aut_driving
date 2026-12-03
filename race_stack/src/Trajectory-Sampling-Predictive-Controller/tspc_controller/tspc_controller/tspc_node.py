@@ -136,7 +136,8 @@ class MPCNode(Node):
         # Subscribers (속도는 같은 메시지에서 읽는다)
         self.pose_sub = self.create_subscription(
             PoseStamped if self.use_real else Odometry, pose_topic, self.pose_update, 1)
-        self.lidar_sub = self.create_subscription(LaserScan, "/scan", self.lidar_callback, 10)
+        # Only the latest scan is consumed. Drop queued scans if planning falls behind.
+        self.lidar_sub = self.create_subscription(LaserScan, "/scan", self.lidar_callback, 1)
 
         # Publishers for drive commands and visualization markers
         self.drive_pub = self.create_publisher(AckermannDriveStamped, drive_topic, 1)
@@ -414,7 +415,6 @@ class MPCNode(Node):
 
         off, planned = self.plan_offsets(win, obs)
         path = self.build_active_path(win, off)
-        self.show_reference_traj(np.vstack((path['x'], path['y'])))
 
         v = max(self.current_speed, 0.0)
         if self.mode == AVOID:
@@ -502,6 +502,9 @@ class MPCNode(Node):
         self.prev_speed_cmd = speed_cmd
         self.drive_msg.drive.speed = (-1.0 if self.use_real else 1.0) * speed_cmd
         self.drive_pub.publish(self.drive_msg)
+
+        # Publish visualization after the command so marker construction cannot delay it.
+        self.show_reference_traj(np.vstack((path['x'], path['y'])))
 
         if now - self.last_log_time > 0.5:
             self.last_log_time = now
