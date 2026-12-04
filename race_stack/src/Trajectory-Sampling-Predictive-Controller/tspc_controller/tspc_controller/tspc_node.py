@@ -109,8 +109,6 @@ class MPCNode(Node):
         self.path_steer = 0.0   # 현재 활성 경로의 Pure Pursuit 조향
         self.max_sight = self.get_parameter("max_sight").value
         self.all_candidates_blocked = False
-        self.blocked_since = None   # 모든 후보가 막힌 채로 정지해 있는 시작 시각 (교착 탈출용)
-        self.wall_stuck_since = None  # 벽 브레이크로 0 이 된 채 정지해 있는 시작 시각 (후진 탈출용)
 
         # 계획 상태
         self.mode = FOLLOW
@@ -267,15 +265,6 @@ class MPCNode(Node):
         self.s_margin = float(gp("avoid_longitudinal_margin"))
         self.collision_radius = self.veh_half + float(gp("collision_margin"))
         self.safety_min_speed = float(gp("safety_min_rollout_speed"))
-        # 모든 후보가 막혀 정지한 채로 갇히면, 계획 경로를 따라 이 속도로 빠져나온다 (0 = 끔)
-        self.safety_creep_speed = max(0.0, float(gp("safety_creep_speed")))
-        self.safety_creep_after = max(0.0, float(gp("safety_creep_after")))
-        # 크리프로 빠져나가기 전에 즉시 앞 구간(길이 x 폭 ±half)이 비었는지 확인한다
-        self.safety_creep_lookahead = max(0.0, float(gp("safety_creep_lookahead")))
-        self.safety_creep_half_width = max(0.0, float(gp("safety_creep_half_width")))
-        # 벽/장애물 경계에 붙어 벽 브레이크가 0 으로 붙잡고 있으면 잼시 뒤로 물러난다 (탈출용, 0 = 끔)
-        self.wall_reverse_speed = max(0.0, float(gp("wall_reverse_speed")))
-        self.wall_reverse_after = max(0.0, float(gp("wall_reverse_after")))
         # "path": 계획 경로를 먼저 검사하고 막혔을 때만 fan 후보 사용 / "fan": 항상 상수 조향 후보 검사
         self.safety_mode = str(gp("safety_mode")).lower()
         self.safety_check_t = float(gp("safety_check_time"))
@@ -516,17 +505,9 @@ class MPCNode(Node):
             if not self.all_candidates_blocked:
                 self.get_logger().error(
                     "All sampled trajectories are in collision; stopping until a clear path is available.")
-                self.blocked_since = time.monotonic()
             self.all_candidates_blocked = True
-            # 정지한 채로 계속 막혀 있으면 계획 경로를 따라 아주 천천히 빠져나온다 (교착 탈출)
-            if (self.safety_creep_speed > 0.0 and self.current_speed < 0.3
-                    and self.blocked_since is not None
-                    and time.monotonic() - self.blocked_since > self.safety_creep_after
-                    and self.creep_corridor_clear()):
-                speed_cmd = self.safety_creep_speed
         else:
             self.all_candidates_blocked = False
-            self.blocked_since = None
 
         # 조향 저역통과 + 변화율 제한
         now = time.monotonic()
@@ -539,18 +520,6 @@ class MPCNode(Node):
             capped = self.wall_limited_speed(steer_cmd, speed_cmd)
             self.wall_brake_interventions += int(capped < speed_cmd)
             speed_cmd = capped
-            # 벽 브레이크가 정지 상태를 0 으로 붙잡고 있으면 잼시 뒤로 물러나 여유를 만든다 (교착 탈출)
-            if speed_cmd < 0.05 and self.current_speed < 0.3:
-                if self.wall_stuck_since is None:
-                    self.wall_stuck_since = time.monotonic()
-                elif (self.wall_reverse_speed > 0.0 and
-                      time.monotonic() - self.wall_stuck_since > self.wall_reverse_after):
-                    steer_cmd = 0.0
-                    speed_cmd = -self.wall_reverse_speed
-            else:
-                self.wall_stuck_since = None
-        else:
-            self.wall_stuck_since = None
         self.prev_steer = steer_cmd
         self.last_steer_update = now
 
@@ -1389,22 +1358,6 @@ class MPCNode(Node):
             yaw[t + 1] = yaw[t] + v[t + 1] * k * dt
         return x, y, yaw, v
 
-    def creep_corridor_clear(self):
-        """크리프로 빠져나갈 바로 앞 구간이 비어 있는지 확인한다.
-
-        차체 축 기준 x ∈ (0, lookahead], |y| < half 띠 안에 LiDAR 점이 하나라도 있으면
-        지금은 빠져나가지 않고 더 기다린다 (장애물/벽으로 크리프가 밀고 들어가지 않도록).
-        """
-        pts = self.lidar_local
-        if pts.shape[0] == 0:
-            return True
-        half = (self.safety_creep_half_width if self.safety_creep_half_width > 0.0
-                else self.collision_radius)
-        ahead = pts[(pts[:, 0] > 0.05) & (pts[:, 0] <= self.safety_creep_lookahead)]
-        if ahead.shape[0] == 0:
-            return True
-        return bool(np.min(np.abs(ahead[:, 1])) >= half)
-
     def check_collision_and_cost(self, x_local, y_local, steer_const, path):
         """
         - 충돌: 후보 궤적을 촘촘히 나눈 점과 LiDAR 점 사이 최소 거리 < collision_radius
@@ -1491,15 +1444,6 @@ class MPCNode(Node):
         # 빈 값이면 환경에 맞는 기본 토픽 (sim: /car_state/odom, 실차: /pf/viz/inferred_pose).
         # 시뮬레이터에서는 /car_state/odom_GT 로 바꿔 100 Hz 원본 자세를 받는다.
         dp("pose_topic", "")
-        # 모든 후보가 막힌 채 정지한 교착 상태에서 계획 경로를 따라 빠져나오는 속도 [m/s] (0 = 끔)
-        dp("safety_creep_speed", 0.0)
-        dp("safety_creep_after", 1.0)
-        # 크리프 직전 확인 구간: 길이 [m] 과 폭 반경 [m] (0 = collision_radius 사용)
-        dp("safety_creep_lookahead", 0.5)
-        dp("safety_creep_half_width", 0.0)
-        # 벽 브레이크 교착 탈출: 이 시간 넘게 정지하면 이 속도로 뒤로 물러난다 [m/s, 0 = 끔]
-        dp("wall_reverse_speed", 0.0)
-        dp("wall_reverse_after", 1.0)
         dp("candidate_speed", 3.0)
         dp("speed_scale", 1.0)
         dp("use_csv_speed", True)
