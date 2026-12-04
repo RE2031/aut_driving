@@ -5,8 +5,10 @@ obstacle_spawner:
     obstacle_size: 0.30            # 한 변 30 cm — 7 m 거리에서 약 10점, min_obs_size 6점을 넘김
     car_width: 0.31
     wall_margin: 0.15              # 벽에서 띄우기 (붙으면 클러스터가 벽과 병합됨)
-    squeeze_clearance: 0.05        # 차가 빠듯하게라도 지나갈 수 있는 최소 여유 (양옆).
-                                   # 통과 가능 폭 = car_width + 2*이 값 = 0.41 m.
+    squeeze_clearance: 0.15        # 차가 빠듯하게라도 지나갈 수 있는 최소 여유 (양옆).
+                                   # 통과 가능 폭 = car_width + 2*이 값 = 0.61 m.
+                                   # 계획기 필요한 폭 = car 0.2032 + 2*edge_min 0.12 = 0.44 m 이상이어야
+                                   # 하므로, 0.05(=0.41 m)는 계획기가 절대 통과할 수 없는 배치였다(교착 원인).
                                    # 이 값이 "한쪽 강제"의 기준이다 — 막힌 쪽이 0.41 m 미만일 때만 강제로 친다
     exclusion_ahead: 5.0           # reaction distance at the re-draw; 3.0 put a cube 0.4 m ahead of the grid
     exclusion_behind: 1.0          # car has already passed at the re-draw, so this only clears the parked car
