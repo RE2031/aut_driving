@@ -1,15 +1,17 @@
 tspc_node:
   ros__parameters:
-    # Apply after tspc_params_fast.yaml and tspc_params_berlin_pass22.yaml; in
-    # the ROS bridge also apply tspc_params_berlin_ros.yaml after them.
+    # Apply after tspc_params_fast.yaml and tspc_params_berlin_pass22.yaml.
     # pass22 keeps the fast profile's tight-passing cap: whenever the planned
     # passage clears an obstacle by less than avoid_clearance, the speed target
-    # is clipped to avoid_tight_speed 1.0 m/s. Raising that cap to the passing
-    # speed keeps ten clean laps in seed 1 with two obstacles per lap and drops
-    # the best flying lap from 11.88 s to 10.10 s (median 12.64 -> 10.91 s).
-    # 2.0 m/s records 10.28 s, 1.8 m/s 10.46 s and 1.6 m/s 10.70 s. Seed 42
+    # is clipped to avoid_tight_speed. The offline eval with seed 1, two
+    # obstacles per lap and ten laps keeps ten clean laps at 2.2 m/s and drops
+    # the best flying lap from 11.88 s to 10.10 s (median 12.64 -> 10.91 s);
+    # 2.0 m/s records 10.28 s, 1.8 m/s 10.46 s and 1.6 m/s 10.70 s, and seed 42
     # with two obstacles also keeps ten clean laps at 2.2 m/s (best 9.62 s).
-    # Seed 1501 with three obstacles hits a wall on lap 5 at s = 23.4 m with
-    # the stock 1.0 m/s cap too, so the denser condition is unchanged here.
-    # Not yet verified in the ROS bridge.
-    avoid_tight_speed: 2.2
+    # Seed 1501 with three obstacles hits a wall on lap 5 at s = 23.4 m with the
+    # stock 1.0 m/s cap too, so the denser condition is unchanged here.
+    # The ROS bridge needs 2.0 m/s: at 2.2 m/s the 2 m gap chicanes still cost
+    # one hit per lap, while 2.0 m/s ran twelve clean laps (best flying lap
+    # 10.41 s) once the node takes /car_state/odom_GT (100 Hz) as its pose
+    # source instead of the 50 Hz republished odometry.
+    avoid_tight_speed: 2.0
