@@ -321,6 +321,37 @@ In the offline 4.4 m/s comparison, adding `-p avoid_release_path_clearance:=0.28
 finished 20 clean laps with a 20.24 s best and 25.22 s median flying lap.
 The clear-section command reached 4.4 m/s while the controller was in AVOID.
 
+### Berlin two-obstacle passing-speed comparison
+
+On the current branch code, the 7.0 m/s profile with a 0.12 m wall margin
+reproduces ten clean laps in seed 1 with two obstacles, but at a 12.14 s best
+and 12.96 s median flying lap instead of the 11.84 s of the earlier run. The
+same run without obstacles takes 8.96 s, and raising `max_speed` from 10 to 12
+does not change it: the raceline and curvature limits already cap the car near
+9.45 m/s. The two obstacles therefore cost about 3 s per lap, so a 10.00-10.99 s
+lap needs that penalty below 2 s.
+
+| Candidate (seed 1, two obstacles, ten laps) | Clean | Best | Median |
+| --- | --- | --- | --- |
+| 7.0 m/s, wall margin 0.12 m | 10/10 | 12.14 s | 12.96 s |
+| 8.0 m/s, wall margin 0.12 m | 10/10 | 12.00 s | 12.62 s |
+| 8.0 m/s, `avoid_speed:=2.2`, wall and LiDAR braking | 10/10 | 11.88 s | 12.64 s |
+
+The wall and LiDAR braking values are `wall_brake_decel:=1.8` with
+`swept_lidar_brake:=true`. Raising only the passing speed to 3.0 m/s on the
+same base kept six laps clean and then hit a wall on lap 7 at s = 16.1 m while
+avoiding at 3.05 m/s, so `avoid_speed` stays at 2.2 m/s. These settings are
+kept in `config/tspc_params_berlin_pass22.yaml`. None of these candidates has
+been verified in the ROS bridge yet.
+
+The clear-section release alone does not change these runs.
+`avoidance_speed_cap` returns no limit unless `avoid_max_speed` is above zero,
+and `avoidance_obstacles_ahead` additionally requires `wall_brake_decel` and
+`swept_lidar_brake` to be active. With the fast profile defaults the release
+overlay is inert: enabling it without those values reproduced the 7.0 m/s lap
+times exactly, lap for lap. Setting `avoid_max_speed:=1.65` made every lap
+slower (13.76 s best) because the cap then applies to the whole AVOID mode.
+
 The DP planner can retain its previous obstacle gap near the car using
 `plan_commit_time` and `plan_commit_min`. If the gap can no longer satisfy
 the normal clearance constraints, the planner can change sides and the final
