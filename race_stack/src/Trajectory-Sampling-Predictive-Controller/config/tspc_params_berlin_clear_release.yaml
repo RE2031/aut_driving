@@ -1,0 +1,5 @@
+tspc_node:
+  ros__parameters:
+    # Apply after tspc_params_fast.yaml and tspc_params_berlin_cautious.yaml.
+    avoid_release_on_clear: true
+    swept_lidar_brake: true

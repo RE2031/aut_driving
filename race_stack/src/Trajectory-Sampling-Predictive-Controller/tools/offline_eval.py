@@ -11,6 +11,7 @@ import argparse
 import importlib.util
 import math
 import os
+from pathlib import Path
 import random
 import sys
 import types
@@ -18,7 +19,10 @@ import types
 import numpy as np
 import yaml
 
-WS = '/home/misys/forza_ws/race_stack'
+WS = Path(os.environ.get('FORZA_RACE_STACK') or next(
+    (p for p in Path(__file__).resolve().parents if (p / 'stack_master').is_dir()),
+    '/home/misys/forza_ws/race_stack',
+))
 MAP_DIR = f'{WS}/stack_master/maps/berlin'
 SIM_PARAMS = f'{WS}/stack_master/config/SIM/sim_params.yaml'
 RM_PARAMS = f'{WS}/utilities/nodes/race_manager/config/race_manager_params.yaml'
