@@ -338,7 +338,6 @@ class MPCNode(Node):
         self.clear_speed_gain = float(gp("clearance_speed_gain"))
         self.follow_clearance = float(gp("follow_ignore_clearance"))
         self.obs_ignore = bool(gp("obstacle_ignore_enable"))
-        self.obs_diameter = float(gp("obstacle_diameter"))
         self.obs_ignore_margin = float(gp("obstacle_ignore_margin"))
         self.obs_cluster_link = float(gp("obstacle_cluster_link"))
         self.avoid_curve_ay = float(gp("avoid_curve_lat_accel"))
@@ -1092,15 +1091,13 @@ class MPCNode(Node):
         return {'s': s, 'd': arr[:, 1]}
 
     def blocking_points(self, obs, d_ref):
-        """장애물 점마다, 그 점이 속한 장애물이 기준선(d_ref, 레이스라인이면 0)을 따라가는 차에 닿을 수 있는지.
+        """장애물 점마다, 그 점이 속한 장애물이 기준선(d_ref, 레이스라인이면 0)을 따라가는 차를 막을 수 있는지.
 
-        점들을 obstacle_cluster_link 이내로 이어진 덩어리(장애물 하나)로 묶는다. 장애물은 크기가 정해진
-        정육면체라 외접원 지름 D(obstacle_diameter) 안에 들어간다. 보이는 점은 모두 표면에 있으므로
-        중심은 각 점에서 D/2 이내이고, 몸체에서 기준선에 가장 가까운 곳은
-            (가장 먼 점의 기준선 거리) - D
-        보다 가까울 수 없다 (회전 각도와 무관한 하한). 모든 점이 기준선 한쪽에 있고 이 하한이
-        차 반폭 + obstacle_ignore_margin 이상이면 '안 막음'(False). 덩어리가 정육면체 하나보다 크면
-        판정하지 않고 막는 것으로 본다. 기능이 꺼져 있으면 전부 True.
+        장애물 크기는 쓰지 않는다(주행 중 GT 금지: 장애물 크기도 GT). LiDAR로 본 점만 쓴다.
+        점들을 obstacle_cluster_link 이내로 이어진 덩어리로 묶고, 덩어리의 모든 점이 기준선 한쪽에 있으며
+        기준선에 가장 가까운 점까지의 횡거리가 차 반폭 + obstacle_ignore_margin 이상이면 '안 막음'(False).
+        보이지 않는 뒷면이 기준선 쪽으로 더 나와 있을 수 있으므로 그만큼은 margin 이 덮어야 한다
+        (margin 값은 오프라인 A/B 로 정한다). 기능이 꺼져 있으면 전부 True.
         """
         n = obs['s'].size
         if n == 0 or not self.obs_ignore:
@@ -1119,10 +1116,8 @@ class MPCNode(Node):
         need = self.veh_half + self.obs_ignore_margin
         for c in np.unique(lab):
             m = lab == c
-            if max(np.ptp(s[m]), np.ptp(d[m])) > self.obs_diameter + link:
-                continue
             em = e[m]
-            if (np.all(em > 0.0) or np.all(em < 0.0)) and np.max(np.abs(em)) - self.obs_diameter >= need:
+            if (np.all(em > 0.0) or np.all(em < 0.0)) and np.min(np.abs(em)) >= need:
                 block[m] = False
         return block
 
@@ -1849,7 +1844,6 @@ class MPCNode(Node):
         dp("clearance_speed_gain", 0.0)
         dp("follow_ignore_clearance", 0.0)
         dp("obstacle_ignore_enable", False)
-        dp("obstacle_diameter", 0.424)
         dp("obstacle_ignore_margin", 0.2)
         dp("obstacle_cluster_link", 0.35)
         dp("avoid_curve_lat_accel", 0.0)
