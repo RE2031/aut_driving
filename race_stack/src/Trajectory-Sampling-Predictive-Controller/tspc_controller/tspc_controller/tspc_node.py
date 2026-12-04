@@ -131,8 +131,11 @@ class MPCNode(Node):
         self.fan_overrides = 0
 
         # Topics
-        # The simulator's fused car state is republished by frenet_odom_republisher.
-        pose_topic = "/pf/viz/inferred_pose" if self.use_real else "/car_state/odom"
+        # The simulator's fused car state is republished by frenet_odom_republisher,
+        # but the bridge also publishes the raw 100 Hz ground truth, so the topic
+        # can be overridden from the launch to feed the planner at 100 Hz.
+        default_pose_topic = "/pf/viz/inferred_pose" if self.use_real else "/car_state/odom"
+        pose_topic = self.get_parameter("pose_topic").value or default_pose_topic
         drive_topic = "/drive"
 
         # Subscribers (속도는 같은 메시지에서 읽는다)
@@ -1438,6 +1441,9 @@ class MPCNode(Node):
         dp("map_name", "hyhall12")
         dp("map_dir", "")
         dp("trajectory_key", "global_traj_wpnts_iqp")
+        # 빈 값이면 환경에 맞는 기본 토픽 (sim: /car_state/odom, 실차: /pf/viz/inferred_pose).
+        # 시뮬레이터에서는 /car_state/odom_GT 로 바꿔 100 Hz 원본 자세를 받는다.
+        dp("pose_topic", "")
         dp("candidate_speed", 3.0)
         dp("speed_scale", 1.0)
         dp("use_csv_speed", True)
