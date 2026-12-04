@@ -317,6 +317,10 @@ class MPCNode(Node):
         self.speed_abs_kappa = bool(gp("path_speed_abs_kappa"))
         # 장애물 여유를 레이스라인 곡률에 비례해 늘림 [m per 1/m] (헤어핀 곡률 1 이면 이 값만큼 더)
         self.obs_curv_gain = float(gp("obstacle_clearance_curvature_gain"))
+        # 계획 경로의 최대 곡률 [1/m] (0 = 끔). 차의 최소 회전 반경은 wheelbase/tan(max_steer) = 0.74 m (곡률 1.35)
+        self.plan_kappa_max = float(gp("plan_max_path_curvature"))
+        # 완화 재시도로 얻은 경로의 속도 상한 [m/s] (0 = avoid_tight_speed 와 같게)
+        self.relaxed_speed = float(gp("avoid_relaxed_speed"))
         # PP 에도 측정 요레이트 기반 지연 예측을 적용 (회피 중 추종 지연 보상)
         self.pp_predict = bool(gp("pp_use_prediction"))
         # PP 예측 시간 [s]. 0 이면 steer_lookahead_time + pose_latency_time
@@ -557,6 +561,9 @@ class MPCNode(Node):
             v_target = min(v_race, v_av, v_lim)
             if self.plan_min_clear < self.clear or self.plan_relaxed:
                 v_target = min(v_target, self.tight_speed)
+            if self.plan_relaxed and self.relaxed_speed > 0.0:
+                # 완화 조건(여유 절반, 기울기 1.6배)으로만 풀린 빠듯한 경로는 더 느리게
+                v_target = min(v_target, self.relaxed_speed)
         else:
             v_target = 0.0
         if self.sight_decel > 0.0 and (self.mode == AVOID or (not self.sight_avoid_only and self.mode != STOP)):
@@ -992,6 +999,13 @@ class MPCNode(Node):
             room_l = room_l - (self.edge_curv_gain * np.maximum(kap, 0.0))[:, None]
             room_r = room_r - (self.edge_curv_gain * np.maximum(-kap, 0.0))[:, None]
         room = np.minimum(room_l, room_r)
+        # 커브 안쪽으로 옮겨 가는 기울기 한계 (station 별). 커브를 돌며 같은 쪽으로 횡이동하면 경로 곡률이
+        # 레이스라인 곡률 + d'' 로 더해져 차의 최소 회전 반경(0.74 m)을 넘는다 (헤어핀 꼭짓점에서 안쪽 회피 실패)
+        inward_slope = None
+        if self.plan_kappa_max > 0.0:
+            kap_r = np.interp(st, s_win, win['kappa'])
+            frac = np.clip(1.0 - np.abs(kap_r) / self.plan_kappa_max, 0.1, 1.0)
+            inward_slope = (np.sign(kap_r), frac)
         if self.wall_dist is not None:
             # 맵의 실제 벽까지 거리로도 제한 (d_left/d_right 가 실제 벽과 어긋난 구간 대비)
             gx = np.interp(st, s_win, win['xy'][:, 0])
@@ -1100,7 +1114,12 @@ class MPCNode(Node):
             cost = cost + nc[1]
             back = np.zeros((N, D), dtype=np.int32)
             for k in range(2, N):
-                tot = cost[:, None] + trans
+                tr = trans
+                if inward_slope is not None and inward_slope[1][k] < 1.0:
+                    sg, fr = inward_slope
+                    # 안쪽 방향 성분 step*sign(kappa) 가 fr*max_slope*ds 를 넘으면 금지
+                    tr = np.where(step * sg[k] > fr[k] * max_slope * ds + 1e-9, np.inf, trans)
+                tot = cost[:, None] + tr
                 back[k] = np.argmin(tot, axis=0)
                 cost = tot[back[k], np.arange(D)] + nc[k]
             j = int(np.argmin(cost))
@@ -1660,6 +1679,8 @@ class MPCNode(Node):
         dp("track_edge_curvature_gain", 0.0)
         dp("path_speed_abs_kappa", False)
         dp("obstacle_clearance_curvature_gain", 0.0)
+        dp("plan_max_path_curvature", 0.0)
+        dp("avoid_relaxed_speed", 0.0)
         dp("pp_use_prediction", False)
         dp("pp_prediction_time", 0.0)
         dp("plan_consistency_decay", 100.0)
