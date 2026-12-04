@@ -7,16 +7,8 @@ tspc_node:
     # profile records 12.14 s and 12.96 s, and the no-obstacle floor is 8.96 s.
     # The passing speed is 2.2 m/s: 3.0 m/s kept six laps clean and then hit a
     # wall on lap 7 at s = 16.1 m. Not yet verified in the ROS bridge.
-    # The fast profile's tight-passing cap (avoid_tight_speed 1.0 m/s) is raised
-    # to the passing speed here: seed 1 with two obstacles keeps ten clean laps
-    # and the best flying lap drops from 11.88 s to 10.10 s (median 10.91 s).
-    # 2.0 m/s records 10.28 s, 1.8 m/s 10.46 s and 1.6 m/s 10.70 s; seed 42
-    # with two obstacles also keeps ten clean laps at 2.2 m/s (best 9.62 s).
-    # Seed 1501 with three obstacles already hit a wall on lap 5 at s = 23.4 m
-    # with the stock 1.0 m/s cap, so the denser condition is unchanged by this.
     max_speed: 8.0
     track_boundary_min_margin: 0.12
     avoid_speed: 2.2
-    avoid_tight_speed: 2.2
     wall_brake_decel: 1.8
     swept_lidar_brake: true
