@@ -269,6 +269,9 @@ class MPCNode(Node):
         # 모든 후보가 막혀 정지한 채로 갇히면, 계획 경로를 따라 이 속도로 빠져나온다 (0 = 끔)
         self.safety_creep_speed = max(0.0, float(gp("safety_creep_speed")))
         self.safety_creep_after = max(0.0, float(gp("safety_creep_after")))
+        # 크리프로 빠져나가기 전에 즉시 앞 구간(길이 x 폭 ±half)이 비었는지 확인한다
+        self.safety_creep_lookahead = max(0.0, float(gp("safety_creep_lookahead")))
+        self.safety_creep_half_width = max(0.0, float(gp("safety_creep_half_width")))
         # "path": 계획 경로를 먼저 검사하고 막혔을 때만 fan 후보 사용 / "fan": 항상 상수 조향 후보 검사
         self.safety_mode = str(gp("safety_mode")).lower()
         self.safety_check_t = float(gp("safety_check_time"))
@@ -514,7 +517,8 @@ class MPCNode(Node):
             # 정지한 채로 계속 막혀 있으면 계획 경로를 따라 아주 천천히 빠져나온다 (교착 탈출)
             if (self.safety_creep_speed > 0.0 and self.current_speed < 0.3
                     and self.blocked_since is not None
-                    and time.monotonic() - self.blocked_since > self.safety_creep_after):
+                    and time.monotonic() - self.blocked_since > self.safety_creep_after
+                    and self.creep_corridor_clear()):
                 speed_cmd = self.safety_creep_speed
         else:
             self.all_candidates_blocked = False
@@ -1369,6 +1373,22 @@ class MPCNode(Node):
             yaw[t + 1] = yaw[t] + v[t + 1] * k * dt
         return x, y, yaw, v
 
+    def creep_corridor_clear(self):
+        """크리프로 빠져나갈 바로 앞 구간이 비어 있는지 확인한다.
+
+        차체 축 기준 x ∈ (0, lookahead], |y| < half 띠 안에 LiDAR 점이 하나라도 있으면
+        지금은 빠져나가지 않고 더 기다린다 (장애물/벽으로 크리프가 밀고 들어가지 않도록).
+        """
+        pts = self.lidar_local
+        if pts.shape[0] == 0:
+            return True
+        half = (self.safety_creep_half_width if self.safety_creep_half_width > 0.0
+                else self.collision_radius)
+        ahead = pts[(pts[:, 0] > 0.05) & (pts[:, 0] <= self.safety_creep_lookahead)]
+        if ahead.shape[0] == 0:
+            return True
+        return bool(np.min(np.abs(ahead[:, 1])) >= half)
+
     def check_collision_and_cost(self, x_local, y_local, steer_const, path):
         """
         - 충돌: 후보 궤적을 촘촘히 나눈 점과 LiDAR 점 사이 최소 거리 < collision_radius
@@ -1458,6 +1478,9 @@ class MPCNode(Node):
         # 모든 후보가 막힌 채 정지한 교착 상태에서 계획 경로를 따라 빠져나오는 속도 [m/s] (0 = 끔)
         dp("safety_creep_speed", 0.0)
         dp("safety_creep_after", 1.0)
+        # 크리프 직전 확인 구간: 길이 [m] 과 폭 반경 [m] (0 = collision_radius 사용)
+        dp("safety_creep_lookahead", 0.5)
+        dp("safety_creep_half_width", 0.0)
         dp("candidate_speed", 3.0)
         dp("speed_scale", 1.0)
         dp("use_csv_speed", True)
