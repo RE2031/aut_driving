@@ -321,6 +321,21 @@ In the offline 4.4 m/s comparison, adding `-p avoid_release_path_clearance:=0.28
 finished 20 clean laps with a 20.24 s best and 25.22 s median flying lap.
 The clear-section command reached 4.4 m/s while the controller was in AVOID.
 
+The DP planner can retain its previous obstacle gap near the car using
+`plan_commit_time` and `plan_commit_min`. If the gap can no longer satisfy
+the normal clearance constraints, the planner can change sides and the final
+speed command is capped at `plan_flip_speed`. `track_edge_curvature_gain`
+adds clearance on the inside of turns. These options default to disabled.
+The gap constraint comes from `lse` and is tried with normal clearance first
+on this branch. Adding `plan_commit_time:=0.5` and
+`track_edge_curvature_gain:=0.15` to the 4.8 m/s clear-section setup completed
+20 collision-free offline laps in seed 1501 with three obstacles. The best
+and median flying laps were 20.36 s and 25.36 s (baseline: 19.94 s and 25.00 s).
+The switches remain opt-in. Applying the G6 passing speeds together with
+these planner changes in seed 1 with two obstacles hit a wall on lap 2.
+A second candidate (`avoid_speed:=2.2`, `avoid_tight_speed:=1.4`,
+`speed_ay_max:=5.5`) recorded 11.70 s before hitting a wall on lap 6.
+
 ### Known limitations
 
 - With the default config (`recovery_enable: false`), a chicane of two obstacles about 1 m apart that forces opposite sides can leave the car stopped (`STOP`).

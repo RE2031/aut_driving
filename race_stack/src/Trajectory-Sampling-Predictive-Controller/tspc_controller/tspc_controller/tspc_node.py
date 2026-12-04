@@ -283,6 +283,10 @@ class MPCNode(Node):
         self.w_slope = float(gp("plan_w_slope"))
         self.w_clear = float(gp("plan_w_clearance"))
         self.w_prev = float(gp("plan_w_consistency"))
+        self.commit_time = max(float(gp("plan_commit_time")), 0.0)
+        self.commit_min = max(float(gp("plan_commit_min")), 0.0)
+        self.flip_speed = max(float(gp("plan_flip_speed")), 0.0)
+        self.edge_curv_gain = max(float(gp("track_edge_curvature_gain")), 0.0)
         self.prev_decay = max(float(gp("plan_consistency_decay")), 0.1)
         self.clear_speed_gain = float(gp("clearance_speed_gain"))
         self.follow_clearance = float(gp("follow_ignore_clearance"))
@@ -473,6 +477,8 @@ class MPCNode(Node):
             v_target = min(v_target, max(self.current_speed - self.dec_max * 0.1, 0.0))
         if self.mode != STOP:
             v_target = float(np.clip(v_target, self.settings.min_speed, self.settings.max_speed))
+        if self.plan_flipped:
+            v_target = min(v_target, self.flip_speed)
 
         # ---------- 후보 경로 안전 점검 ----------
         steer_cmd, global_paths, best_idx, path_clear = self.run_candidate_mpc(state, path, v_target)
@@ -484,6 +490,8 @@ class MPCNode(Node):
         if self.mode != STOP:
             v_target = max(v_target, self.prev_speed_cmd - self.cmd_decel * dt_cmd)
         speed_cmd = min(v_target, avoid_cap)
+        if self.plan_flipped:
+            speed_cmd = min(speed_cmd, self.flip_speed)
         if self.mode == STOP:
             steer_cmd = self.path_steer
             speed_cmd = 0.0
@@ -834,6 +842,7 @@ class MPCNode(Node):
           비용 = w_off*d^2 + w_slope*(Δd/Δs)^2 + w_clear*(여유 부족)^2 + w_prev*(d - 직전 계획)^2
         을 최소화하는 d(s) 를 DP 로 구한다. 장애물/트랙 경계의 최소 여유는 hard 제약.
         """
+        self.plan_flipped = False
         s_win = win['s']
         d_ego = win['d_ego']
         in_range = (obs['s'] > -self.settings.veh_length) & (obs['s'] < self.detect_distance)
@@ -868,6 +877,10 @@ class MPCNode(Node):
         dr = np.interp(st, s_win, win['dr'])
         room_l = dl[:, None] - vh - dg[None, :]               # 차 왼쪽 가장자리 ~ 왼쪽 경계
         room_r = dr[:, None] - vh + dg[None, :]
+        if self.edge_curv_gain > 0.0:
+            curvature = np.interp(st, s_win, win['kappa'])
+            room_l -= (self.edge_curv_gain * np.maximum(curvature, 0.0))[:, None]
+            room_r -= (self.edge_curv_gain * np.maximum(-curvature, 0.0))[:, None]
         room = np.minimum(room_l, room_r)
         if self.wall_dist is not None:
             # 맵의 실제 벽까지 거리로도 제한 (d_left/d_right 가 실제 벽과 어긋난 구간 대비)
@@ -906,6 +919,7 @@ class MPCNode(Node):
             node_cost = node_cost + self.w_clear * np.maximum(clear_soft - clear_map, 0.0) ** 2
 
         # --- 직전 계획과의 일관성 (좌/우 선택이 매 주기 바뀌지 않도록) ---
+        commit_block = None
         if self.plan_s_g is not None:
             prev_rel = self.ahead_of(self.plan_s_g, win['s_ego_g'])
             order = np.argsort(prev_rel)
@@ -916,6 +930,18 @@ class MPCNode(Node):
             # 가까운 구간일수록 직전 계획을 유지 (먼 구간은 새로 보인 정보로 좌/우를 바꿀 수 있게)
             w = self.w_prev * valid * np.exp(-st / self.prev_decay)
             node_cost = node_cost + w[:, None] * (dg[None, :] - prev_k[:, None]) ** 2
+            if self.planner == "dp" and self.commit_time > 0.0 and obs['s'].size:
+                limit = self.commit_min + self.commit_time * max(self.current_speed, 0.0)
+                longitudinal_margin = 0.5 * self.settings.veh_length + self.s_margin
+                occupied = ((st[:, None] >= obs['s'] - longitudinal_margin)
+                            & (st[:, None] <= obs['s'] + longitudinal_margin + self.obs_depth))
+                active = valid & (st > 0.0) & (st <= limit) & occupied.any(axis=1)
+                if active.any():
+                    obstacle_offsets = obs['d'][None, :]
+                    previous = prev_k[:, None]
+                    lower = np.where(occupied & (obstacle_offsets < previous), obstacle_offsets, -math.inf).max(axis=1)
+                    upper = np.where(occupied & (obstacle_offsets >= previous), obstacle_offsets, math.inf).min(axis=1)
+                    commit_block = active[:, None] & ((dg <= lower[:, None]) | (dg >= upper[:, None]))
 
         slope0 = math.tan(float(np.clip(win['psi_err'], -0.8, 0.8)))
         d0 = float(np.clip(d_ego, dg[0], dg[-1]))
@@ -931,10 +957,12 @@ class MPCNode(Node):
                     d0 = float(np.clip(dp0, dg[0], dg[-1]))
                     slope0 = float(np.interp(0.0, pr, np.gradient(pd, pr)))
 
-        def solve(min_clear, edge_min, max_slope, cm=None):
+        def solve(min_clear, edge_min, max_slope, cm=None, keep_side=None):
             """hard 제약(최소 여유, 최대 횡기울기)을 주고 DP 를 푼다. 해가 없으면 None."""
             cm = clear_map if cm is None else cm
             blocked = (room < edge_min) | (cm < min_clear)
+            if keep_side is not None:
+                blocked |= keep_side
             blocked[0] = False          # 현재 위치 station 은 제약하지 않는다 (이미 그 자리에 있음)
             nc = np.where(blocked, np.inf, node_cost)
             step = dg[None, :] - dg[:, None]                    # i -> j
@@ -986,6 +1014,10 @@ class MPCNode(Node):
                 if np.isfinite(costs[b]):
                     sol = (cands[b], blocked)
                     used_lattice = True
+        if sol is None and commit_block is not None and commit_block.any():
+            sol = solve(self.min_clear + hard_extra, self.edge_min + hard_extra,
+                        self.max_slope, keep_side=commit_block)
+            self.plan_flipped = sol is None
         if sol is None:
             sol = solve(self.min_clear + hard_extra, self.edge_min + hard_extra, self.max_slope)
         self.plan_relaxed = False
@@ -1492,6 +1524,10 @@ class MPCNode(Node):
         dp("plan_w_slope", 2.0)
         dp("plan_w_clearance", 150.0)
         dp("plan_w_consistency", 3.0)
+        dp("plan_commit_time", 0.0)
+        dp("plan_commit_min", 1.0)
+        dp("plan_flip_speed", 1.0)
+        dp("track_edge_curvature_gain", 0.0)
         dp("plan_consistency_decay", 100.0)
         dp("clearance_speed_gain", 0.0)
         dp("follow_ignore_clearance", 0.0)
