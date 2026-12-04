@@ -109,6 +109,7 @@ class MPCNode(Node):
         self.path_steer = 0.0   # 현재 활성 경로의 Pure Pursuit 조향
         self.max_sight = self.get_parameter("max_sight").value
         self.all_candidates_blocked = False
+        self.blocked_since = None   # 모든 후보가 막힌 채로 정지해 있는 시작 시각 (교착 탈출용)
 
         # 계획 상태
         self.mode = FOLLOW
@@ -265,6 +266,9 @@ class MPCNode(Node):
         self.s_margin = float(gp("avoid_longitudinal_margin"))
         self.collision_radius = self.veh_half + float(gp("collision_margin"))
         self.safety_min_speed = float(gp("safety_min_rollout_speed"))
+        # 모든 후보가 막혀 정지한 채로 갇히면, 계획 경로를 따라 이 속도로 빠져나온다 (0 = 끔)
+        self.safety_creep_speed = max(0.0, float(gp("safety_creep_speed")))
+        self.safety_creep_after = max(0.0, float(gp("safety_creep_after")))
         # "path": 계획 경로를 먼저 검사하고 막혔을 때만 fan 후보 사용 / "fan": 항상 상수 조향 후보 검사
         self.safety_mode = str(gp("safety_mode")).lower()
         self.safety_check_t = float(gp("safety_check_time"))
@@ -505,9 +509,16 @@ class MPCNode(Node):
             if not self.all_candidates_blocked:
                 self.get_logger().error(
                     "All sampled trajectories are in collision; stopping until a clear path is available.")
+                self.blocked_since = time.monotonic()
             self.all_candidates_blocked = True
+            # 정지한 채로 계속 막혀 있으면 계획 경로를 따라 아주 천천히 빠져나온다 (교착 탈출)
+            if (self.safety_creep_speed > 0.0 and self.current_speed < 0.3
+                    and self.blocked_since is not None
+                    and time.monotonic() - self.blocked_since > self.safety_creep_after):
+                speed_cmd = self.safety_creep_speed
         else:
             self.all_candidates_blocked = False
+            self.blocked_since = None
 
         # 조향 저역통과 + 변화율 제한
         now = time.monotonic()
@@ -1444,6 +1455,9 @@ class MPCNode(Node):
         # 빈 값이면 환경에 맞는 기본 토픽 (sim: /car_state/odom, 실차: /pf/viz/inferred_pose).
         # 시뮬레이터에서는 /car_state/odom_GT 로 바꿔 100 Hz 원본 자세를 받는다.
         dp("pose_topic", "")
+        # 모든 후보가 막힌 채 정지한 교착 상태에서 계획 경로를 따라 빠져나오는 속도 [m/s] (0 = 끔)
+        dp("safety_creep_speed", 0.0)
+        dp("safety_creep_after", 1.0)
         dp("candidate_speed", 3.0)
         dp("speed_scale", 1.0)
         dp("use_csv_speed", True)
