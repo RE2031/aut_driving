@@ -110,6 +110,7 @@ class MPCNode(Node):
         self.max_sight = self.get_parameter("max_sight").value
         self.all_candidates_blocked = False
         self.blocked_since = None   # 모든 후보가 막힌 채로 정지해 있는 시작 시각 (교착 탈출용)
+        self.wall_stuck_since = None  # 벽 브레이크로 0 이 된 채 정지해 있는 시작 시각 (후진 탈출용)
 
         # 계획 상태
         self.mode = FOLLOW
@@ -272,6 +273,9 @@ class MPCNode(Node):
         # 크리프로 빠져나가기 전에 즉시 앞 구간(길이 x 폭 ±half)이 비었는지 확인한다
         self.safety_creep_lookahead = max(0.0, float(gp("safety_creep_lookahead")))
         self.safety_creep_half_width = max(0.0, float(gp("safety_creep_half_width")))
+        # 벽/장애물 경계에 붙어 벽 브레이크가 0 으로 붙잡고 있으면 잼시 뒤로 물러난다 (탈출용, 0 = 끔)
+        self.wall_reverse_speed = max(0.0, float(gp("wall_reverse_speed")))
+        self.wall_reverse_after = max(0.0, float(gp("wall_reverse_after")))
         # "path": 계획 경로를 먼저 검사하고 막혔을 때만 fan 후보 사용 / "fan": 항상 상수 조향 후보 검사
         self.safety_mode = str(gp("safety_mode")).lower()
         self.safety_check_t = float(gp("safety_check_time"))
@@ -535,6 +539,18 @@ class MPCNode(Node):
             capped = self.wall_limited_speed(steer_cmd, speed_cmd)
             self.wall_brake_interventions += int(capped < speed_cmd)
             speed_cmd = capped
+            # 벽 브레이크가 정지 상태를 0 으로 붙잡고 있으면 잼시 뒤로 물러나 여유를 만든다 (교착 탈출)
+            if speed_cmd < 0.05 and self.current_speed < 0.3:
+                if self.wall_stuck_since is None:
+                    self.wall_stuck_since = time.monotonic()
+                elif (self.wall_reverse_speed > 0.0 and
+                      time.monotonic() - self.wall_stuck_since > self.wall_reverse_after):
+                    steer_cmd = 0.0
+                    speed_cmd = -self.wall_reverse_speed
+            else:
+                self.wall_stuck_since = None
+        else:
+            self.wall_stuck_since = None
         self.prev_steer = steer_cmd
         self.last_steer_update = now
 
@@ -1481,6 +1497,9 @@ class MPCNode(Node):
         # 크리프 직전 확인 구간: 길이 [m] 과 폭 반경 [m] (0 = collision_radius 사용)
         dp("safety_creep_lookahead", 0.5)
         dp("safety_creep_half_width", 0.0)
+        # 벽 브레이크 교착 탈출: 이 시간 넘게 정지하면 이 속도로 뒤로 물러난다 [m/s, 0 = 끔]
+        dp("wall_reverse_speed", 0.0)
+        dp("wall_reverse_after", 1.0)
         dp("candidate_speed", 3.0)
         dp("speed_scale", 1.0)
         dp("use_csv_speed", True)
