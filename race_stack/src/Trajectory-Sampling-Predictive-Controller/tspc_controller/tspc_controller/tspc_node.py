@@ -131,6 +131,7 @@ class MPCNode(Node):
         self.plan_s_g = None               # 직전 계획 (트랙 전역 s) / 오프셋
         self.plan_d = None
         self.plan_min_clear = math.inf     # 직전 계획의 앞쪽 최소 여유 [m]
+        self.plan_tight_dist = math.inf    # 계획 경로에서 여유가 avoid_clearance 보다 좁아지는 첫 지점까지 [m]
         self.plan_relaxed = False          # 완화 조건으로 구한 계획인지
         self.plan_infeasible = False       # 이번 주기에 경로를 찾지 못했는지
         self.infeasible_count = 0
@@ -387,6 +388,7 @@ class MPCNode(Node):
         self.cmd_accel = float(gp("speed_cmd_accel"))
         self.cmd_decel = float(gp("speed_cmd_decel"))
         self.avoid_dec = float(gp("avoid_approach_decel"))
+        self.tight_decel = float(gp("avoid_tight_decel"))
 
     def build_raceline_geometry(self):
         """레이스라인 누적거리, 접선/좌측 법선, 윈도우 크기를 미리 계산한다 (폐곡선 가정)."""
@@ -649,8 +651,8 @@ class MPCNode(Node):
                 v_avoid = min(v_avoid, max(math.sqrt(self.avoid_curve_ay / max(k_o, 1e-3)), self.tight_speed))
             v_av = math.sqrt(v_avoid ** 2 + 2.0 * self.avoid_dec * gap) if math.isfinite(gap) else math.inf
             v_target = min(v_race, v_av, v_lim)
-            if self.plan_min_clear < self.clear or self.plan_relaxed:
-                v_target = min(v_target, self.tight_speed)
+            v_tight = self.tight_speed_limit()
+            v_target = min(v_target, v_tight)
         else:
             v_target = 0.0
         if self.recovering and self.mode != STOP:
@@ -666,8 +668,8 @@ class MPCNode(Node):
         lim = {'race': v_race, 'path': v_lim}
         if self.mode == AVOID:
             lim['approach'] = v_av
-            if self.plan_min_clear < self.clear or self.plan_relaxed:
-                lim['tight'] = self.tight_speed
+            if math.isfinite(v_tight):
+                lim['tight'] = v_tight
         if self.recovering:
             lim['recover'] = self.recover_speed
         if self.plan_reach_brake:
@@ -1163,6 +1165,7 @@ class MPCNode(Node):
             self.plan_s_g = None
             self.plan_d = None
             self.plan_min_clear = math.inf
+            self.plan_tight_dist = math.inf
             self.plan_relaxed = False
             self.plan_infeasible = False
             self.plan_reach_brake = False
@@ -1393,6 +1396,9 @@ class MPCNode(Node):
         cidx = np.clip(np.rint((d_plan - dg[0]) / self.DP_DD).astype(int), 0, D - 1)
         cvals = clear_map[np.arange(N), cidx][near]
         self.plan_min_clear = float(np.min(cvals)) if cvals.size else math.inf
+        # 좁은 통로(여유 < avoid_clearance)가 시작되는 거리: avoid_tight_decel > 0 이면 이 거리로 감속 곡선을 만든다
+        tight = np.nonzero(clear_map[np.arange(N), cidx][1:] < self.clear)[0]
+        self.plan_tight_dist = float(st[1:][tight[0]]) if tight.size else math.inf
 
         self.plan_s_g = (win['s_ego_g'] + st) % self.track_length
         self.plan_d = d_plan.copy()
@@ -1400,6 +1406,24 @@ class MPCNode(Node):
             reason = "장애물 회피 경로" if relevant else "레이스라인 복귀 중"
             self.set_mode(AVOID, f"{reason}: max |d|={np.max(np.abs(d_plan)):.2f} m")
         return self.offsets_from_plan(win, st, d_plan), True
+
+    def tight_speed_limit(self):
+        """
+        좁은 통로 속도 상한 [m/s] (없으면 inf).
+        avoid_tight_decel <= 0: 계획 앞쪽(약 1.5 m) 여유가 avoid_clearance 보다 좁거나 완화 해이면 avoid_tight_speed (계단식).
+        avoid_tight_decel > 0: 좁은 통로가 시작되는 지점까지 그 감속도로 avoid_tight_speed 에 닿는 감속 곡선
+          sqrt(v_tight^2 + 2 * a * 거리). 완화 해인데 좁은 지점이 없으면 계단식과 같다.
+        """
+        if self.tight_decel > 0.0:
+            dist = self.plan_tight_dist
+            if not math.isfinite(dist):
+                dist = 0.0 if self.plan_relaxed else math.inf
+            if math.isfinite(dist):
+                return math.sqrt(self.tight_speed ** 2 + 2.0 * self.tight_decel * dist)
+            return math.inf
+        if self.plan_min_clear < self.clear or self.plan_relaxed:
+            return self.tight_speed
+        return math.inf
 
     def reach_block(self, win, st, dg, d_ego, slope0):
         """
@@ -1948,6 +1972,7 @@ class MPCNode(Node):
         dp("avoid_ay_max", 0.0)
         dp("avoid_speed", 1.5)
         dp("avoid_tight_speed", 1.0)
+        dp("avoid_tight_decel", 0.0)
         dp("rejoin_distance", 1.5)
         dp("rejoin_done_tolerance", 0.10)
         dp("rejoin_heading_tolerance", 3.2)
