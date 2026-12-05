@@ -173,7 +173,8 @@ tspc_node:
     # 좁은 통로 감속 곡선 (2026-12-05, 개발 노트 s_entry_reach): 0 이면 계획 앞 1.5 m 안이 좁을 때 avoid_tight_speed 로
     #   한 번에 낮춘다(계단식). > 0 이면 좁은 통로가 시작되는 지점까지 이 감속도 [m/s^2] 로 avoid_tight_speed 에 닿는
     #   감속 곡선을 쓴다 (스위퍼 입구 급제동 -> 제동 오버스티어 -> 벽 충돌 대책).
-    avoid_tight_decel: 0.0
+    #   4.0 + plan_reach_enable: 300회 완주 281 -> 289 (고침 11 / 깨짐 3). 단독 4.0 은 281 로 기준선과 같음.
+    avoid_tight_decel: 4.0
     # 레이스라인(회피 중에는 활성 경로)을 막지 않는 장애물은 회피 모드 진입과 접근 감속에서 뺀다 (개발 노트 obstacle_ignore).
     # LiDAR 점들을 덩어리로 묶고, 모두 한쪽에 있으면서 가장 가까운 점의 횡거리 >= 차 반폭 + margin 이면 '안 막음'.
     # 장애물 크기는 쓰지 않는다(주행 중 GT 금지). DP 계획과 후보 궤적 안전층은 모든 점을 그대로 본다.
@@ -207,7 +208,8 @@ tspc_node:
     #   현재 곡률, 그 뒤는 최대 곡률 min(tan(max_steer)/wheelbase, plan_reach_ay_max/v^2). 범위를
     #   plan_reach_margin [m] 넘게 벗어난 칸만 막는다. 범위 안에 공칭/완화/복구 해가 없으면 범위 안에서 장애물에
     #   겹치지 않는 해를 유지하며 plan_reach_brake_speed 로 제동한다 (min_speed 아래로는 내려가지 않음).
-    plan_reach_enable: false
+    #   avoid_tight_decel 4.0 과 함께 켠다 (단독은 285/300, 함께 289/300).
+    plan_reach_enable: true
     plan_reach_horizon: 1.2
     plan_reach_delay: 0.1
     plan_reach_ay_max: 10.0
