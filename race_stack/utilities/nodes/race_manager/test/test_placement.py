@@ -144,6 +144,28 @@ class SpreadTest(unittest.TestCase):
                                           sorted(c.s for c in chosen)[1:])]
             self.assertTrue(all(g >= 2.0 for g in gaps), f'seed {seed}: {gaps}')
 
+    def test_partial_spread_tops_up_with_physical_clearance(self):
+        stations = [6.0, 2.0, 4.0, 8.0, 10.0, 10.2]
+        candidates = [_cand('LEFT', 0.3)._replace(s=s, x=s, d=0.26, y=0.26) for s in stations]
+        candidates.append(_cand('LEFT', 0.3)._replace(s=12.0, x=12.0))
+        rng = random.Random(0)
+        rng.shuffle = lambda order: None
+        chosen, relaxed = draw(
+            candidates, 6, rng, _StraightTrack(), wall_margin=0.15, size=0.30,
+            min_obstacle_gap=0.50, slots=[], chicane_span=2.5, car_width=0.31,
+            squeeze_clearance=0.15, spread=5.0,
+        )
+        self.assertEqual([candidate.s for candidate in chosen], stations[:5])
+        self.assertEqual(relaxed, ['spread: relaxed arc spacing for remaining obstacles'])
+
+    def test_empty_candidate_pool_is_reported_as_empty(self):
+        chosen, relaxed = draw(
+            [], 5, random.Random(0), _StraightTrack(), wall_margin=0.15, size=0.30,
+            min_obstacle_gap=0.50, slots=[], chicane_span=2.5, car_width=0.31,
+            squeeze_clearance=0.15, spread=1.0,
+        )
+        self.assertEqual((chosen, relaxed), ([], []))
+
     def test_a_chicane_pair_stays_together_under_spread(self):
         for seed in range(5):
             chosen, _relaxed = self._draw('spread:1.0 chicane:1:0.10', 2, seed)
