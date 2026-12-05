@@ -94,6 +94,7 @@ class MPCNode(Node):
         self.last_steer_update = time.monotonic()
         self.last_scan = None
         self.last_scan_received_at = -math.inf
+        self.last_scan_stamp_ns = 0
         self.use_real = self.get_parameter("real_environment").value
         self.map_filename = self.get_parameter("map_name").value
         self.map_dir = self.get_parameter("map_dir").value
@@ -375,6 +376,13 @@ class MPCNode(Node):
     # -----------------------------------------------------------
     def lidar_callback(self, scan_msg):
         """ Store the latest LaserScan. """
+        stamp = scan_msg.header.stamp
+        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        # The bridge can republish the same physics sample when its timers slip.
+        # Only independent scans may confirm obstacle cells or refresh freshness.
+        if stamp_ns != 0 and stamp_ns == self.last_scan_stamp_ns:
+            return
+        self.last_scan_stamp_ns = stamp_ns
         self.last_scan = scan_msg
         self.last_scan_received_at = time.monotonic()
         self.scan_generation += 1

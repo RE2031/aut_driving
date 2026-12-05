@@ -1,6 +1,7 @@
 import math
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -58,3 +59,27 @@ class ScanFrameAlignmentTest(unittest.TestCase):
         )
         node.scan_pose_sync = False
         self.assertIs(MPCNode.lidar_in_current_pose(node), node.lidar_local)
+
+
+class ScanGenerationTest(unittest.TestCase):
+    def test_republished_scan_does_not_confirm_or_refresh(self):
+        node = SimpleNamespace(last_scan_stamp_ns=0, scan_generation=0)
+        stamp = SimpleNamespace(sec=1, nanosec=0)
+        scan = SimpleNamespace(header=SimpleNamespace(stamp=stamp))
+        with patch("tspc_controller.tspc_node.time.monotonic", side_effect=[10.0, 12.0]):
+            MPCNode.lidar_callback(node, scan)
+            MPCNode.lidar_callback(node, scan)
+            self.assertEqual(node.scan_generation, 1)
+            self.assertEqual(node.last_scan_received_at, 10.0)
+
+            stamp.nanosec = 10
+            MPCNode.lidar_callback(node, scan)
+            self.assertEqual(node.scan_generation, 2)
+            self.assertEqual(node.last_scan_received_at, 12.0)
+
+    def test_unstamped_samples_are_independent(self):
+        node = SimpleNamespace(last_scan_stamp_ns=0, scan_generation=0)
+        scan = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=0, nanosec=0)))
+        MPCNode.lidar_callback(node, scan)
+        MPCNode.lidar_callback(node, scan)
+        self.assertEqual(node.scan_generation, 2)
