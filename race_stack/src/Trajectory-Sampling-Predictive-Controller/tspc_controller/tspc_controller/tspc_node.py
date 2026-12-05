@@ -118,6 +118,7 @@ class MPCNode(Node):
         self.plan_s_g = None               # 직전 계획 (트랙 전역 s) / 오프셋
         self.plan_d = None
         self.plan_min_clear = math.inf     # 직전 계획의 앞쪽 최소 여유 [m]
+        self.plan_clear_all = math.inf     # 직전 계획 전체의 최소 여유 [m]
         self.plan_relaxed = False          # 완화 조건으로 구한 계획인지
         self.plan_infeasible = False       # 이번 주기에 경로를 찾지 못했는지
         self.infeasible_count = 0
@@ -329,6 +330,14 @@ class MPCNode(Node):
         self.prev_decay = max(float(gp("plan_consistency_decay")), 0.1)
         self.clear_speed_gain = float(gp("clearance_speed_gain"))
         self.follow_clearance = float(gp("follow_ignore_clearance"))
+        self.free_clear = float(gp("avoid_free_clearance"))
+        # 안전층 차체 상자 [뒤 x0, 앞 x1] (pose 기준). 비우면 기존 원(collision_radius) 검사.
+        # 시뮬레이터 충돌 상자: 라이다(앞 0.27 m) 중심 ±(lf+lr)/2 -> [0.105, 0.435], 폭 = veh_width
+        sb = [float(v) for v in gp("safety_box_x")]
+        self.safety_box = (sb[0], sb[1], 0.5 * self.settings.veh_width) if len(sb) == 2 and sb[1] > sb[0] else None
+        self.box_margin = float(gp("safety_box_margin"))
+        self.w_inside = float(gp("plan_w_inside"))
+        self.inside_range = float(gp("plan_inside_range"))
         self.avoid_curve_ay = float(gp("avoid_curve_lat_accel"))
         # 곡률을 볼 범위: 장애물 앞 1 m ~ 뒤 avoid_curve_ahead [m] (헤어핀 입구 장애물이 헤어핀 곡률을 보게)
         self.avoid_curve_ahead = float(gp("avoid_curve_ahead"))
@@ -346,6 +355,12 @@ class MPCNode(Node):
         self.recover_slope = float(gp("recovery_max_lateral_slope"))
         self.recover_clear_factor = float(gp("recovery_clearance_factor"))
         self.recover_footprint = float(gp("recovery_footprint_half"))
+        # 차체 점유 길이 (pose 기준 앞/뒤). 음수면 veh_length/2. 시뮬레이터 충돌 상자는 라이다(앞 0.27 m) 중심
+        # ±0.165 m 라서 앞 끝이 pose 앞 0.435 m 이다. 앞을 0.29 m 로 보면 장애물 바로 앞에서 횡이동을 늦게 시작해
+        # 앞 모서리가 장애물을 친다.
+        fo, ro = float(gp("veh_front_overhang")), float(gp("veh_rear_overhang"))
+        self.veh_front = fo if fo >= 0.0 else 0.5 * self.settings.veh_length
+        self.veh_rear = ro if ro >= 0.0 else 0.5 * self.settings.veh_length
         self.scan_pose_sync = bool(gp("scan_pose_sync"))
         # scan 이 최신 pose 보다 늦을 때의 외삽: twist = odom 속도/요레이트, diff = 직전 pose 두 개의 차분
         # (PF pose 는 떨려서 차분 외삽이 LiDAR 점을 흩뜨리고 유령 장애물을 만든다)
@@ -544,9 +559,9 @@ class MPCNode(Node):
         elif self.mode == AVOID:
             # 회피 속도 상한은 가장 가까운 앞쪽 장애물까지 거리에 맞춘 감속 곡선으로 적용 (급제동 방지)
             # 앞쪽(차 옆 포함) 장애물까지 거리. 이미 지나쳤으면 감속하지 않는다 (복귀 구간은 곡률 한계만 적용)
-            ahead = obs['s'][obs['s'] > -0.5 * self.settings.veh_length] if obs['s'].size else obs['s']
+            ahead = obs['s'][obs['s'] > -self.veh_rear] if obs['s'].size else obs['s']
             if ahead.size:
-                gap = max(float(np.min(ahead)) - 0.5 * self.settings.veh_length, 0.0)
+                gap = max(float(np.min(ahead)) - self.veh_front, 0.0)
             else:
                 gap = math.inf
             v_avoid = self.avoid_speed
@@ -558,6 +573,9 @@ class MPCNode(Node):
                 # 하한은 min_speed (예전엔 avoid_tight_speed 라서 tight 를 올리면 헤어핀에서도 그 속도로 들어갔다)
                 v_avoid = min(v_avoid, max(math.sqrt(self.avoid_curve_ay / max(k_o, 1e-3)), self.settings.min_speed))
             v_av = math.sqrt(v_avoid ** 2 + 2.0 * self.avoid_dec * gap) if math.isfinite(gap) else math.inf
+            if self.free_clear > 0.0 and self.plan_clear_all >= self.free_clear and not self.plan_relaxed:
+                # 계획 경로 전체가 장애물에서 free_clear 이상 떨어져 있으면 회피 감속 없이 경로 곡률 한계만 적용
+                v_av = math.inf
             v_target = min(v_race, v_av, v_lim)
             if self.plan_min_clear < self.clear or self.plan_relaxed:
                 v_target = min(v_target, self.tight_speed)
@@ -975,6 +993,7 @@ class MPCNode(Node):
             self.plan_s_g = None
             self.plan_d = None
             self.plan_min_clear = math.inf
+            self.plan_clear_all = math.inf
             self.plan_relaxed = False
             self.plan_infeasible = False
             self.infeasible_count = 0
@@ -1023,13 +1042,14 @@ class MPCNode(Node):
         node_cost = self.w_off * dg[None, :] ** 2 + self.w_clear * np.maximum(edge_soft - room, 0.0) ** 2
 
         # --- 장애물 (station 별 횡방향 여유) ---
-        def make_clear_map(s_half, depth):
-            """station 별, 횡오프셋 별 '차체 가장자리 ~ 가장 가까운 장애물 점' 거리."""
+        def make_clear_map(s_front, s_rear, depth):
+            """station 별, 횡오프셋 별 '차체 가장자리 ~ 가장 가까운 장애물 점' 거리.
+            차가 station st 에 있을 때 [st - s_rear, st + s_front] 를 차지한다고 본다."""
             cm = np.full((N, D), np.inf)
             if obs['s'].size:
                 # 장애물 점은 보이는 면뿐이므로 진행 방향 뒤쪽으로 depth 만큼 이어져 있다고 본다
-                lo = obs['s'] - s_half
-                hi = obs['s'] + s_half + depth
+                lo = obs['s'] - s_front
+                hi = obs['s'] + s_rear + depth
                 occ = (st[:, None] >= lo[None, :]) & (st[:, None] <= hi[None, :])   # (N, M)
                 gap = np.abs(dg[:, None] - obs['d'][None, :]) - vh                    # (D, M)
                 for k in range(N):
@@ -1038,7 +1058,7 @@ class MPCNode(Node):
                         cm[k] = np.min(gap[:, m], axis=1)
             return cm
 
-        clear_map = make_clear_map(0.5 * self.settings.veh_length + self.s_margin, self.obs_depth)
+        clear_map = make_clear_map(self.veh_front + self.s_margin, self.veh_rear + self.s_margin, self.obs_depth)
         if self.obs_curv_gain > 0.0:
             # 급커브에서는 차체가 경로에 대해 비스듬히 돌아 모서리가 장애물 쪽으로 더 나가고 추종 오차도 커진다.
             # 장애물 여유를 곡률에 비례해 늘린 것과 같게 하려고 clear_map 을 그만큼 줄인다 (hard/soft 모두 적용)
@@ -1046,6 +1066,13 @@ class MPCNode(Node):
             clear_map = clear_map - (self.obs_curv_gain * kap_o)[:, None]
         if obs['s'].size:
             node_cost = node_cost + self.w_clear * np.maximum(clear_soft - clear_map, 0.0) ** 2
+        if self.w_inside > 0.0 and obs['s'].size:
+            # 커브 안쪽 선호: 장애물 근처(앞뒤 inside_range) station 에서 커브 안쪽(kappa 부호 방향)으로 비키면
+            # 곡률에 비례해 비용을 깎는다. 경로가 짧아져 랩타임이 준다. 장애물 없는 구간은 레이스라인 그대로.
+            near_obs = np.any((st[:, None] >= obs['s'][None, :] - self.inside_range)
+                              & (st[:, None] <= obs['s'][None, :] + self.inside_range), axis=1)
+            kap_i = np.interp(st, s_win, win['kappa'])
+            node_cost = node_cost - (self.w_inside * kap_i * near_obs)[:, None] * dg[None, :]
 
         # --- 직전 계획과의 일관성 (좌/우 선택이 매 주기 바뀌지 않도록) ---
         valid = np.zeros(N, dtype=bool)
@@ -1065,8 +1092,8 @@ class MPCNode(Node):
         commit_block = None
         if self.commit_time > 0.0 and self.plan_s_g is not None and obs['s'].size:
             c_dist = self.commit_min + self.commit_time * max(self.current_speed, 0.0)
-            lo_s = obs['s'] - (0.5 * self.settings.veh_length + self.s_margin)
-            hi_s = obs['s'] + 0.5 * self.settings.veh_length + self.s_margin + self.obs_depth
+            lo_s = obs['s'] - (self.veh_front + self.s_margin)
+            hi_s = obs['s'] + self.veh_rear + self.s_margin + self.obs_depth
             for k in range(1, N):
                 if st[k] > c_dist or not valid[k]:
                     continue
@@ -1184,7 +1211,8 @@ class MPCNode(Node):
             # 저속 복구: 속도 비례 여유 없이 크게 완화한 조건으로 다시 풀고 recover_speed 로 빠져나간다
             # 저속에서는 차를 짧은 점유(진행 방향 ±recovery_footprint_half)로 근사한다. 1 m 간격 시케인처럼
             # 차를 비스듬히 틀어야만 빠져나가는 배치도 통과할 수 있게. 실제 충돌은 안전층(fan)이 따로 점검한다.
-            cm_r = make_clear_map(self.recover_footprint, 0.0)
+            f_shift = max(self.veh_front - 0.5 * self.settings.veh_length, 0.0)   # 앞 끝이 더 나간 만큼 앞으로 늘림
+            cm_r = make_clear_map(self.recover_footprint + f_shift, self.recover_footprint, 0.0)
             sol = solve(self.min_clear * self.recover_clear_factor, self.edge_min * self.recover_clear_factor,
                         self.recover_slope, cm_r)
             recovering = sol is not None
@@ -1224,6 +1252,9 @@ class MPCNode(Node):
         cidx = np.clip(np.rint((d_plan - dg[0]) / self.DP_DD).astype(int), 0, D - 1)
         cvals = clear_map[np.arange(N), cidx][near]
         self.plan_min_clear = float(np.min(cvals)) if cvals.size else math.inf
+        # 계획 전체 구간의 최소 여유 (장애물에서 충분히 떨어져 지나가면 회피 감속을 생략하는 데 사용)
+        call = clear_map[np.arange(1, N), cidx[1:]]
+        self.plan_clear_all = float(np.min(call)) if call.size else math.inf
 
         self.plan_s_g = (win['s_ego_g'] + st) % self.track_length
         self.plan_d = d_plan.copy()
@@ -1373,6 +1404,21 @@ class MPCNode(Node):
         v_i = np.minimum(path['v_prof'], np.sqrt(ay / np.maximum(np.abs(kappa), 1e-4)))
         return float(np.min(np.sqrt(v_i ** 2 + 2.0 * self.dec_max * path['cum'])))
 
+    def box_collides(self, xs, ys, yaws, pts):
+        """ego 좌표계 자세들 (xs, ys, yaws) 에서 차체 상자 [x0, x1] x [-w/2, w/2] 와 점 pts 의 거리가
+        collision_margin 보다 작은 자세가 있으면 True."""
+        if pts.shape[0] == 0 or len(xs) == 0:
+            return False
+        x0, x1, hw = self.safety_box
+        dx = pts[None, :, 0] - np.asarray(xs)[:, None]
+        dy = pts[None, :, 1] - np.asarray(ys)[:, None]
+        c, sn = np.cos(yaws)[:, None], np.sin(yaws)[:, None]
+        lx = c * dx + sn * dy
+        ly = -sn * dx + c * dy
+        gx = np.maximum(np.maximum(x0 - lx, lx - x1), 0.0)
+        gy = np.maximum(np.abs(ly) - hw, 0.0)
+        return float(np.min(np.hypot(gx, gy))) < self.box_margin
+
     def path_collides(self, path):
         """활성 경로의 앞쪽 (v*safety_check_time + 0.5 m) 이 LiDAR 점과 collision_radius 이내로 지나가는지."""
         pts = self.lidar_local
@@ -1388,6 +1434,20 @@ class MPCNode(Node):
         dy = path['y'][m] - self.current_y
         lx = cy * dx + sy * dy
         ly = -sy * dx + cy * dy
+        if self.safety_box is not None:
+            # 차체 상자(시뮬레이터 충돌 판정과 같은 모양)로 검사. 경로 접선을 헤딩으로 쓰고 현재 자세도 포함.
+            yw = np.arctan2(np.gradient(ly), np.gradient(lx)) if lx.size > 1 else np.zeros_like(lx)
+            if self.box_collides(np.r_[0.0, lx], np.r_[0.0, ly], np.r_[0.0, yw], pts):
+                return True
+            # 조향이 이미 한계면 차는 경로보다 덜 돈다: 한계 조향을 유지한 궤적(정지거리 만큼)도 검사
+            if abs(self.path_steer) >= 0.95 * self.settings.max_steer:
+                xs, ys, ys_yaw, _ = self.simulate_candidate(float(np.clip(self.path_steer, self.settings.min_steer,
+                                                                          self.settings.max_steer)), self.current_speed)
+                cum = np.r_[0.0, np.cumsum(np.hypot(np.diff(xs), np.diff(ys)))]
+                k = cum <= dist
+                if self.box_collides(xs[k], ys[k], ys_yaw[k], pts):
+                    return True
+            return False
         d2 = (lx[:, None] - pts[None, :, 0]) ** 2 + (ly[:, None] - pts[None, :, 1]) ** 2
         return float(np.sqrt(np.min(d2))) < self.collision_radius
 
@@ -1521,7 +1581,12 @@ class MPCNode(Node):
             qx = np.interp(tt, np.arange(n_pts), x_local)
             qy = np.interp(tt, np.arange(n_pts), y_local)
             far = np.hypot(qx, qy) >= 0.10   # 출발점 근처는 제외
-            qx, qy = qx[far], qy[far]
+            if self.safety_box is not None and qx.size > 1:
+                qyaw = np.arctan2(np.gradient(qy), np.gradient(qx))
+                collision = self.box_collides(qx, qy, qyaw, pts)
+                qx, qy = qx[:0], qy[:0]
+            else:
+                qx, qy = qx[far], qy[far]
             if qx.size:
                 dx = qx[:, None] - pts[None, :, 0]
                 dy = qy[:, None] - pts[None, :, 1]
@@ -1686,6 +1751,11 @@ class MPCNode(Node):
         dp("plan_consistency_decay", 100.0)
         dp("clearance_speed_gain", 0.0)
         dp("follow_ignore_clearance", 0.0)
+        dp("avoid_free_clearance", 0.0)
+        dp("safety_box_x", [0.0])
+        dp("safety_box_margin", 0.03)
+        dp("plan_w_inside", 0.0)
+        dp("plan_inside_range", 1.0)
         dp("avoid_curve_lat_accel", 0.0)
         dp("avoid_curve_ahead", 1.5)
         dp("clearance_speed_gain_hard", -1.0)
@@ -1701,6 +1771,8 @@ class MPCNode(Node):
         dp("recovery_max_lateral_slope", 1.5)
         dp("recovery_clearance_factor", 0.5)
         dp("recovery_footprint_half", 0.12)
+        dp("veh_front_overhang", -1.0)
+        dp("veh_rear_overhang", -1.0)
         dp("scan_pose_sync", True)
         dp("scan_pose_extrapolation", "twist")
 
