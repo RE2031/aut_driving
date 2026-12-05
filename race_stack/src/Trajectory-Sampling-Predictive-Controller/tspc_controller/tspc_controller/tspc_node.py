@@ -138,6 +138,7 @@ class MPCNode(Node):
         self.prev_speed_cmd = 0.0
         self.pose_hist = collections.deque(maxlen=60)   # (stamp, x, y, yaw): scan 시각의 자세를 찾는 데 사용
         self.recovering = False                          # 저속 복구 모드 (공칭 경로가 없을 때)
+        self.plan_reach_brake = False                    # 도달 범위 안 해가 여유 0 해뿐이라 제동 중
         self.fan_checks = 0                # 안전층 점검 횟수 / PP 조향을 다른 후보로 바꾼 횟수 (진단용)
         self.fan_overrides = 0
 
@@ -349,6 +350,12 @@ class MPCNode(Node):
         self.recover_slope = float(gp("recovery_max_lateral_slope"))
         self.recover_clear_factor = float(gp("recovery_clearance_factor"))
         self.recover_footprint = float(gp("recovery_footprint_half"))
+        self.reach_enable = bool(gp("plan_reach_enable"))
+        self.reach_horizon = float(gp("plan_reach_horizon"))
+        self.reach_delay = float(gp("plan_reach_delay"))
+        self.reach_ay_max = float(gp("plan_reach_ay_max"))
+        self.reach_margin = float(gp("plan_reach_margin"))
+        self.reach_brake_speed = float(gp("plan_reach_brake_speed"))
         self.scan_pose_sync = bool(gp("scan_pose_sync"))
 
         self.ay_max = float(gp("speed_ay_max"))
@@ -651,6 +658,8 @@ class MPCNode(Node):
         if self.plan_infeasible and self.mode != STOP:
             # 경로가 잠시 없을 때: 직전 계획을 유지하며 최대 감속 (바로 정지 명령을 내리면 급제동으로 불안정)
             v_target = min(v_target, max(self.current_speed - self.dec_max * 0.1, 0.0))
+        if self.plan_reach_brake and self.mode != STOP:
+            v_target = min(v_target, self.reach_brake_speed)
         if self.mode != STOP:
             v_target = float(np.clip(v_target, self.settings.min_speed, self.settings.max_speed))
         # diagnostics only (offline tools read it): which limit set the speed target this cycle
@@ -661,6 +670,8 @@ class MPCNode(Node):
                 lim['tight'] = self.tight_speed
         if self.recovering:
             lim['recover'] = self.recover_speed
+        if self.plan_reach_brake:
+            lim['reach_brake'] = self.reach_brake_speed
         if self.plan_infeasible:
             lim['infeasible'] = max(self.current_speed - self.dec_max * 0.1, 0.0)
         self.speed_why = min(lim, key=lim.get) if self.mode != STOP else 'stop'
@@ -1154,6 +1165,7 @@ class MPCNode(Node):
             self.plan_min_clear = math.inf
             self.plan_relaxed = False
             self.plan_infeasible = False
+            self.plan_reach_brake = False
             self.infeasible_count = 0
             return np.zeros(len(s_win)), False
 
@@ -1239,6 +1251,8 @@ class MPCNode(Node):
 
         slope0 = math.tan(float(np.clip(win['psi_err'], -0.8, 0.8)))
         d0 = float(np.clip(d_ego, dg[0], dg[-1]))
+        # 차가 지금 상태에서 따라갈 수 없는 칸 (plan_reach_enable). 실제 위치·헤딩 기준이라 이어 짜기 전에 구한다.
+        reach_blk = [self.reach_block(win, st, dg, d_ego, slope0) if self.reach_enable else None]
         # 차량이 직전 계획에서 크게 벗어나지 않았으면 직전 계획 위(현재 s)에서 이어서 계획한다.
         # 매번 실제 위치에서 다시 시작하면 언더스티어 등으로 밀린 만큼 경로도 따라 밀려 추종기가 보정하지 못한다.
         if self.plan_s_g is not None and self.replan_reset > 0.0:
@@ -1256,6 +1270,8 @@ class MPCNode(Node):
             cm = clear_map if cm is None else cm
             blocked = (room < edge_min) | (cm < min_clear)
             blocked[0] = False          # 현재 위치 station 은 제약하지 않는다 (이미 그 자리에 있음)
+            if reach_blk[0] is not None:
+                blocked = blocked | reach_blk[0]
             nc = np.where(blocked, np.inf, node_cost)
             step = dg[None, :] - dg[:, None]                    # i -> j
             trans = self.w_slope * (step / ds) ** 2
@@ -1283,6 +1299,8 @@ class MPCNode(Node):
         if self.planner == "lattice":
             blocked = (room < self.edge_min + hard_extra) | (clear_map < self.min_clear + hard_extra)
             blocked[0] = False
+            if reach_blk[0] is not None:
+                blocked = blocked | reach_blk[0]
             kref = np.interp(st, s_win, win['kappa'])
             nc_b = np.where(blocked, np.inf, node_cost)
             d_lat = self.lattice_solve(st, dg, nc_b, d0, slope0, kref)
@@ -1323,6 +1341,22 @@ class MPCNode(Node):
             sol = solve(self.min_clear * self.recover_clear_factor, self.edge_min * self.recover_clear_factor,
                         self.recover_slope, cm_r)
             recovering = sol is not None
+        self.plan_reach_brake = False
+        if sol is None and reach_blk[0] is not None:
+            # 도달 범위 안에는 공칭/완화/복구 해가 없다. 범위 밖(따라갈 수 없는) 해로 갈아타지 않고,
+            # 범위 안에서 장애물·벽에 겹치지만 않는 해를 유지하며 제동한다.
+            sol = solve(0.0, 0.0, self.recover_slope)
+            if sol is None:
+                # 범위 안에 그런 해도 없으면 범위 제약 없이 기존 단계를 다시 푼다 (제동은 유지)
+                reach_blk[0] = None
+                sol = solve(self.min_clear + hard_extra, self.edge_min + hard_extra, self.max_slope)
+                if sol is None:
+                    sol = solve(self.min_clear * self.relax_factor + hard_extra,
+                                self.edge_min * self.relax_factor + hard_extra, self.max_slope * self.relax_slope)
+                if sol is None and self.recover_enable:
+                    sol = solve(self.min_clear * self.recover_clear_factor, self.edge_min * self.recover_clear_factor,
+                                self.recover_slope, make_clear_map(self.recover_footprint, 0.0))
+            self.plan_reach_brake = sol is not None
         if sol is not None and recovering != self.recovering:
             self.get_logger().info("Recovery mode " + ("ON (low-speed)" if recovering else "OFF"))
         self.recovering = recovering
@@ -1366,6 +1400,37 @@ class MPCNode(Node):
             reason = "장애물 회피 경로" if relevant else "레이스라인 복귀 중"
             self.set_mode(AVOID, f"{reason}: max |d|={np.max(np.abs(d_plan)):.2f} m")
         return self.offsets_from_plan(win, st, d_plan), True
+
+    def reach_block(self, win, st, dg, d_ego, slope0):
+        """
+        DP 격자 중 차가 지금 상태에서 따라갈 수 없는 칸 (N x D, True = 금지).
+        Frenet 근사 d'' = kappa_car - kappa_ref(s) 로, 지연 거리(v * plan_reach_delay) 동안은 현재 곡률
+        (yaw rate / v), 그 뒤는 좌우 최대 곡률 min(tan(max_steer)/wheelbase, plan_reach_ay_max / v^2)로 꺾었을 때의
+        횡위치를 양 끝으로 보고, 그 범위를 plan_reach_margin 넘게 벗어난 칸을 막는다. plan_reach_horizon 앞까지만.
+        """
+        N, D = st.size, dg.size
+        out = np.zeros((N, D), dtype=bool)
+        H = min(self.reach_horizon, float(st[-1]))
+        if H <= 0.0:
+            return out
+        v = max(self.current_speed, 0.0)
+        kmax = math.tan(self.settings.max_steer) / self.settings.wheelbase
+        v2 = v * v                                                     # 아주 작은 v 는 v^2 가 0 으로 내려간다
+        ke = min(kmax, self.reach_ay_max / v2) if (v2 > 0.0 and self.reach_ay_max > 0.0) else kmax
+        kc = float(np.clip(self.current_yaw_rate / v, -kmax, kmax)) if v2 > 0.0 else 0.0
+        # 계획 격자(st) 위에서 구간별 곡률을 상수로 보고 정확히 적분: d' += a*ds, d += d'*ds + a*ds^2/2
+        dx = np.diff(st)
+        kr = np.interp(st[:-1], win['s'], win['kappa'])
+        ends = []
+        for sg in (-1.0, 1.0):
+            acc = np.where(st[:-1] < v * self.reach_delay, kc, sg * ke) - kr
+            sl = slope0 + np.concatenate(([0.0], np.cumsum(acc * dx)))
+            ends.append(d_ego + np.concatenate(([0.0], np.cumsum(sl[:-1] * dx + 0.5 * acc * dx * dx))))
+        lo = np.minimum(ends[0], ends[1])
+        hi = np.maximum(ends[0], ends[1])
+        m = (st > 0.0) & (st <= H)
+        out[m] = (dg[None, :] < lo[m, None] - self.reach_margin) | (dg[None, :] > hi[m, None] + self.reach_margin)
+        return out
 
     @staticmethod
     def _quintic(u):
@@ -1854,6 +1919,12 @@ class MPCNode(Node):
         dp("recovery_max_lateral_slope", 1.5)
         dp("recovery_clearance_factor", 0.5)
         dp("recovery_footprint_half", 0.12)
+        dp("plan_reach_enable", False)
+        dp("plan_reach_horizon", 1.2)
+        dp("plan_reach_delay", 0.1)
+        dp("plan_reach_ay_max", 10.0)
+        dp("plan_reach_margin", 0.15)
+        dp("plan_reach_brake_speed", 0.0)
         dp("scan_pose_sync", True)
 
         # 속도 / 복귀
