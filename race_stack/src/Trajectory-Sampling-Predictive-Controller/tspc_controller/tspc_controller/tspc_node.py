@@ -484,7 +484,8 @@ class MPCNode(Node):
             v_target = min(v_target, self.flip_speed)
 
         # ---------- 후보 경로 안전 점검 ----------
-        steer_cmd, global_paths, best_idx, path_clear = self.run_candidate_mpc(state, path, v_target)
+        lidar_ego = self.lidar_in_current_pose()
+        steer_cmd, global_paths, best_idx, path_clear = self.run_candidate_mpc(state, path, v_target, lidar_ego)
         # 속도 명령 증가율 제한 (모드 전환 등으로 목표 속도가 갑자기 뛰는 것 방지). 감속은 즉시 허용.
         dt_cmd = min(max(time.monotonic() - self.last_steer_update, 0.0), 0.1)
         # 가속 제한은 (직전 명령, 현재 속도) 중 큰 값 기준, 감속 제한은 직전 명령 기준.
@@ -741,6 +742,28 @@ class MPCNode(Node):
         r = ranges[sel]
         a = angles[sel]
         self.lidar_local = np.stack([r * np.cos(a) + self.lidar_x_offset, r * np.sin(a)], axis=1)
+
+    def lidar_in_current_pose(self):
+        """Align scan-frame points with the current vehicle frame for collision checks."""
+        points = self.lidar_local
+        if not self.scan_pose_sync or self.last_scan is None or not points.size:
+            return points
+
+        stamp = self.last_scan.header.stamp
+        scan_x, scan_y, scan_yaw = self.pose_at(stamp.sec + stamp.nanosec * 1e-9)
+        dx, dy = scan_x - self.current_x, scan_y - self.current_y
+        dyaw = scan_yaw - self.current_yaw
+        if dx == 0.0 and dy == 0.0 and dyaw == 0.0:
+            return points
+
+        # Translate in world coordinates, then rotate into the current vehicle frame.
+        cy, sy = math.cos(self.current_yaw), math.sin(self.current_yaw)
+        cos_delta, sin_delta = math.cos(dyaw), math.sin(dyaw)
+        x, y = points.T
+        return np.column_stack((
+            cy * dx + sy * dy + cos_delta * x - sin_delta * y,
+            -sy * dx + cy * dy + sin_delta * x + cos_delta * y,
+        ))
 
     def pose_at(self, t):
         """
@@ -1253,9 +1276,8 @@ class MPCNode(Node):
             return math.inf
         return self.avoid_max_speed
 
-    def path_collides(self, path):
+    def path_collides(self, path, pts):
         """활성 경로의 앞쪽 (v*safety_check_time + 0.5 m) 이 LiDAR 점과 collision_radius 이내로 지나가는지."""
-        pts = self.lidar_local
         if pts.shape[0] == 0:
             return False
         dist = max(self.current_speed, 0.0) * self.safety_check_t + 0.5
@@ -1358,7 +1380,7 @@ class MPCNode(Node):
             yaw[t + 1] = yaw[t] + v[t + 1] * k * dt
         return x, y, yaw, v
 
-    def check_collision_and_cost(self, x_local, y_local, steer_const, path):
+    def check_collision_and_cost(self, x_local, y_local, steer_const, path, pts):
         """
         - 충돌: 후보 궤적을 촘촘히 나눈 점과 LiDAR 점 사이 최소 거리 < collision_radius
           (collision_radius 는 DP 최소 여유 veh_half + avoid_min_clearance 보다 작아야 한다)
@@ -1370,7 +1392,6 @@ class MPCNode(Node):
         y_global = self.current_y + sin_y * x_local + cos_y * y_local
 
         collision = False
-        pts = self.lidar_local
         if pts.shape[0] > 0:
             front = pts[:, 0] > -0.1
             pts = pts[front]
@@ -1399,13 +1420,13 @@ class MPCNode(Node):
             cost += 1e6
         return collision, cost
 
-    def run_candidate_mpc(self, vehicle_state, path, v_target):
+    def run_candidate_mpc(self, vehicle_state, path, v_target, lidar_ego):
         """
         Pure Pursuit 조향이 충돌하지 않으면 그대로 쓴다 (이산 후보 간 튐 방지).
         충돌하면 충돌하지 않는 후보 중 비용이 가장 작은 것을 고른다.
         """
         self.fan_checks += 1
-        if self.safety_mode == "path" and not self.path_collides(path):
+        if self.safety_mode == "path" and not self.path_collides(path, lidar_ego):
             # 계획 경로가 정지거리 안에서 안전하면 경로 추종 조향을 그대로 쓴다
             return float(self.path_steer), [], -1, True
         steering_candidates = self.generate_candidate_controls()
@@ -1416,7 +1437,7 @@ class MPCNode(Node):
         sin_y = math.sin(self.current_yaw)
         for steer_const in steering_candidates:
             x_l, y_l, yaw_l, v_l = self.simulate_candidate(steer_const, v_target)
-            collision, cost = self.check_collision_and_cost(x_l, y_l, steer_const, path)
+            collision, cost = self.check_collision_and_cost(x_l, y_l, steer_const, path, lidar_ego)
             path_global = np.zeros((4, self.settings.horizon + 1))
             path_global[0, :] = self.current_x + cos_y * x_l - sin_y * y_l
             path_global[1, :] = self.current_y + sin_y * x_l + cos_y * y_l
