@@ -83,3 +83,37 @@ class ScanGenerationTest(unittest.TestCase):
         MPCNode.lidar_callback(node, scan)
         MPCNode.lidar_callback(node, scan)
         self.assertEqual(node.scan_generation, 2)
+
+
+class FrenetProjectionTest(unittest.TestCase):
+    def test_matches_dense_projection_with_rotated_scan_and_waypoint_ties(self):
+        node = SimpleNamespace(
+            wall_margin=0.15, near_map_wall=lambda pts: pts[:, 0] < -0.5,
+        )
+        win = {
+            "xy": np.array([[-1.0, 0.0], [0.0, 0.0], [1.0, 0.0]]),
+            "tan": np.array([[1.0, 0.0], [0.8, 0.6], [1.0, 0.0]]),
+            "nrm": np.array([[0.0, 1.0], [-0.6, 0.8], [0.0, 1.0]]),
+            "s_rel": np.array([-1.0, 0.0, 1.0]),
+            "along_ego": 0.25,
+            "dl": np.array([0.8, 1.0, 1.1]),
+            "dr": np.array([0.7, 0.9, 1.0]),
+        }
+        x, y, yaw = 0.0, 0.0, math.pi
+        sc = np.array([[0.5, -0.35], [1.0, -0.22], [-1.05, 0.44], [-0.5, 0.0]])
+        points = np.column_stack((
+            x + math.cos(yaw) * sc[:, 0] - math.sin(yaw) * sc[:, 1],
+            y + math.sin(yaw) * sc[:, 0] + math.cos(yaw) * sc[:, 1],
+        ))
+        diff = points[:, None, :] - win["xy"][None, :, :]
+        k = np.argmin(np.sum(diff * diff, axis=2), axis=1)
+        rel = diff[np.arange(len(points)), k]
+        d = np.sum(rel * win["nrm"][k], axis=1)
+        s = win["s_rel"][k] + np.sum(rel * win["tan"][k], axis=1) - win["along_ego"]
+        inside = ((d < win["dl"][k] - node.wall_margin)
+                  & (d > -win["dr"][k] + node.wall_margin)
+                  & ~node.near_map_wall(points))
+
+        actual = MPCNode.frenet_of_points(node, win, sc, (x, y, yaw))
+        for result, expected in zip(actual, (s, d, inside)):
+            np.testing.assert_array_equal(result, expected)

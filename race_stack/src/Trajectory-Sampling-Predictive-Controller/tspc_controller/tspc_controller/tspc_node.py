@@ -843,9 +843,13 @@ class MPCNode(Node):
             py + sy * pts[:, 0] + cy * pts[:, 1],
         ], axis=1)
         W = win['xy']
-        diff = P[:, None, :] - W[None, :, :]               # (M, K, 2)
-        k = np.argmin(np.sum(diff * diff, axis=2), axis=1)
-        rel = diff[np.arange(P.shape[0]), k]
+        dx = P[:, None, 0] - W[:, 0]
+        dy = P[:, None, 1] - W[:, 1]
+        np.square(dx, out=dx)
+        np.square(dy, out=dy)
+        dx += dy
+        k = np.argmin(dx, axis=1)
+        rel = P - W[k]
         along = np.sum(rel * win['tan'][k], axis=1)
         lat = np.sum(rel * win['nrm'][k], axis=1)
         s_p = win['s_rel'][k] + along - win['along_ego']
