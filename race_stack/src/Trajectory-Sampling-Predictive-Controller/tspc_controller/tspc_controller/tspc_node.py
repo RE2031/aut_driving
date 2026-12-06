@@ -28,6 +28,40 @@ def smoothstep(u):
     return u * u * (3.0 - 2.0 * u)
 
 
+def solve_lateral_grid(offsets, node_cost, first_cost, station_spacing, max_step, slope_weight):
+    # Only neighbouring offsets inside the slope limit can reach each column.
+    # Visit valid predecessors by ascending index to preserve dense-DP tie breaking.
+    stations, columns = node_cost.shape
+    indices = np.arange(columns)
+    if columns == 1 or math.isnan(max_step):
+        reach = 0
+    else:
+        pitch = offsets[1] - offsets[0]
+        reach = math.ceil(min(max(max_step / pitch, 0), columns - 1))
+    predecessors = indices + np.arange(-reach, reach + 1)[:, None]
+    inside_grid = (predecessors >= 0) & (predecessors < columns)
+    predecessors = np.clip(predecessors, 0, columns - 1)
+    step = offsets - offsets[predecessors]
+    allowed = inside_grid & (np.abs(step) <= max_step)
+    transitions = np.where(allowed, slope_weight * (step / station_spacing) ** 2, np.inf)
+
+    cost = first_cost
+    back = np.zeros((stations, columns), dtype=np.int32)
+    for station in range(2, stations):
+        total = cost[predecessors] + transitions
+        choice = np.argmin(total, axis=0)
+        back[station] = predecessors[choice, indices]
+        cost = total[choice, indices] + node_cost[station]
+
+    last = int(np.argmin(cost))
+    if not np.isfinite(cost[last]):
+        return None
+    route = np.zeros(stations, dtype=np.int32)
+    route[-1] = last
+    for station in range(stations - 1, 1, -1):
+        route[station - 1] = back[station, route[station]]
+    return offsets[route]
+
 @dataclass
 class MPCSettings:
     """ Dataclass to store MPC settings and hyperparameters """
@@ -1001,26 +1035,11 @@ class MPCNode(Node):
                 blocked |= keep_side
             blocked[0] = False          # 현재 위치 station 은 제약하지 않는다 (이미 그 자리에 있음)
             nc = np.where(blocked, np.inf, node_cost)
-            step = dg[None, :] - dg[:, None]                    # i -> j
-            trans = self.w_slope * (step / ds) ** 2
-            trans = np.where(np.abs(step) <= max_slope * ds + 1e-9, trans, np.inf)
             # 첫 구간은 현재 헤딩 방향을 반영 (d'(0) ≈ tan(psi_err))
-            cost = self.w_slope * ((dg - d0) / ds - slope0) ** 2
-            cost = np.where(np.abs(dg - d0) <= max_slope * ds + self.DP_DD, cost, np.inf)
-            cost = cost + nc[1]
-            back = np.zeros((N, D), dtype=np.int32)
-            for k in range(2, N):
-                tot = cost[:, None] + trans
-                back[k] = np.argmin(tot, axis=0)
-                cost = tot[back[k], np.arange(D)] + nc[k]
-            j = int(np.argmin(cost))
-            if not np.isfinite(cost[j]):
-                return None
-            path_idx = np.zeros(N, dtype=np.int64)
-            path_idx[-1] = j
-            for k in range(N - 1, 1, -1):
-                path_idx[k - 1] = back[k][path_idx[k]]
-            return dg[path_idx], blocked
+            first_cost = self.w_slope * ((dg - d0) / ds - slope0) ** 2
+            first_cost = np.where(np.abs(dg - d0) <= max_slope * ds + self.DP_DD, first_cost, np.inf)
+            route = solve_lateral_grid(dg, nc, first_cost + nc[1], ds, max_slope * ds + 1e-9, self.w_slope)
+            return (route, blocked) if route is not None else None
 
         sol = None
         used_lattice = False
