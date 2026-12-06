@@ -456,7 +456,7 @@ class MPCNode(Node):
         # ---------- 목표 속도 ----------
         v_race = win['v_race']
         v_lim = self.path_speed_limit(path)
-        avoid_cap = math.inf
+        safety_cap = math.inf
         if self.mode == FOLLOW:
             v_target = min(v_race, v_lim)
         elif self.mode == AVOID:
@@ -467,7 +467,7 @@ class MPCNode(Node):
                 gap = max(float(np.min(ahead)) - 0.5 * self.settings.veh_length, 0.0)
             else:
                 gap = math.inf
-            avoid_cap = self.avoidance_speed_cap(gap, win['psi_err'])
+            safety_cap = self.avoidance_speed_cap(gap, win['psi_err'])
             v_avoid = self.avoid_speed
             if self.avoid_curve_ay > 0.0 and ahead.size:
                 # 장애물이 급코너에 있으면 회피 속도를 그 곡률에 맞게 낮춘다 (헤어핀 ~1.7 m/s, 직선은 avoid_speed)
@@ -476,34 +476,27 @@ class MPCNode(Node):
                 k_o = float(np.max(np.abs(win['kappa'][m]))) if np.any(m) else 0.0
                 v_avoid = min(v_avoid, max(math.sqrt(self.avoid_curve_ay / max(k_o, 1e-3)), self.tight_speed))
             v_av = math.sqrt(v_avoid ** 2 + 2.0 * self.avoid_dec * gap) if math.isfinite(gap) else math.inf
-            v_target = min(v_race, v_av, v_lim, avoid_cap)
+            v_target = min(v_race, v_av, v_lim)
             if self.plan_min_clear < self.clear or self.plan_relaxed:
-                v_target = min(v_target, self.tight_speed)
+                safety_cap = min(safety_cap, self.tight_speed)
         else:
             v_target = 0.0
         if self.recovering and self.mode != STOP:
-            v_target = min(v_target, self.recover_speed)
+            safety_cap = min(safety_cap, self.recover_speed)
         if self.plan_infeasible and self.mode != STOP:
             # 경로가 잠시 없을 때: 직전 계획을 유지하며 최대 감속 (바로 정지 명령을 내리면 급제동으로 불안정)
             v_target = min(v_target, max(self.current_speed - self.dec_max * 0.1, 0.0))
         if self.mode != STOP:
             v_target = float(np.clip(v_target, self.settings.min_speed, self.settings.max_speed))
         if self.plan_flipped:
-            v_target = min(v_target, self.flip_speed)
+            safety_cap = min(safety_cap, self.flip_speed)
+        v_target = min(v_target, safety_cap)
 
         # ---------- 후보 경로 안전 점검 ----------
         lidar_ego = self.lidar_in_current_pose()
         steer_cmd, global_paths, best_idx, path_clear = self.run_candidate_mpc(state, path, v_target, lidar_ego)
-        # 속도 명령 증가율 제한 (모드 전환 등으로 목표 속도가 갑자기 뛰는 것 방지). 감속은 즉시 허용.
         dt_cmd = min(max(time.monotonic() - self.last_steer_update, 0.0), 0.1)
-        # 가속 제한은 (직전 명령, 현재 속도) 중 큰 값 기준, 감속 제한은 직전 명령 기준.
-        # (현재 속도 기준으로 감속을 제한하면 명령이 실제 속도 아래로 내려가지 못해 브레이크가 거의 안 걸린다)
-        v_target = min(v_target, max(self.prev_speed_cmd, self.current_speed) + self.cmd_accel * dt_cmd)
-        if self.mode != STOP:
-            v_target = max(v_target, self.prev_speed_cmd - self.cmd_decel * dt_cmd)
-        speed_cmd = min(v_target, avoid_cap)
-        if self.plan_flipped:
-            speed_cmd = min(speed_cmd, self.flip_speed)
+        speed_cmd = self.rate_limited_speed(v_target, safety_cap, dt_cmd)
         if self.mode == STOP:
             steer_cmd = self.path_steer
             speed_cmd = 0.0
@@ -673,6 +666,15 @@ class MPCNode(Node):
         if not self.use_map_filter or self.wall_dist is None:
             return np.zeros(P.shape[0], dtype=bool)
         return self.map_wall_distance(P) < self.map_wall_margin
+
+    def rate_limited_speed(self, target, safety_cap, dt):
+        # Smooth ordinary speed changes without letting the deceleration ramp
+        # raise the command above a tight-passage or recovery safety limit.
+        acceleration_limit = max(self.prev_speed_cmd, self.current_speed) + self.cmd_accel * dt
+        target = min(target, acceleration_limit)
+        if self.mode != STOP:
+            target = max(target, self.prev_speed_cmd - self.cmd_decel * dt)
+        return min(target, safety_cap)
 
     def wall_limited_speed(self, steer, speed):
         """Brake for the swept body under the actual, rate-limited steering command."""
