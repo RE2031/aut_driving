@@ -1294,34 +1294,49 @@ class MPCNode(Node):
                 nx_ = np.interp(st, s_win, win['nrm'][:, 0]); ny_ = np.interp(st, s_win, win['nrm'][:, 1])
             corners = ((L2, W2), (L2, -W2), (-L2, W2), (-L2, -W2), (0.0, W2), (0.0, -W2))
 
-            def hit(k, dfrom, dto):
-                scale = np.maximum(1.0 - kr_[k] * dto, 0.2)
+            tab = [dl, dr] + ([gx_, gy_, nx_, ny_] if self.wall_dist is not None else [])
+
+            def hit(kk, dfrom, dto):
+                """전이 (station kk, dfrom -> dto) 들의 차체 겹침. 모두 같은 길이 (T,) 배열로 한꺼번에 계산."""
+                kr = kr_[kk]
+                scale = np.maximum(1.0 - kr * dto, 0.2)
                 th = np.arctan((dto - dfrom) / ds / scale)
                 c, s_ = np.cos(th), np.sin(th)
                 bad = np.zeros(dto.size, dtype=bool)
-                m = np.abs(so - st[k]) < L2 + clr + 0.3
-                if np.any(m):
+                for k in np.unique(kk):
+                    m = np.abs(so - st[k]) < L2 + clr + 0.3
+                    if not np.any(m):
+                        continue
+                    r = kk == k
                     sm_, dm_ = so[m][None, :], do[m][None, :]
-                    dx = (sm_ - st[k]) * np.maximum(1.0 - kr_[k] * 0.5 * (dm_ + dto[:, None]), 0.2)
-                    dy = dm_ - dto[:, None]
-                    a = dx * c[:, None] + dy * s_[:, None]
-                    b = -dx * s_[:, None] + dy * c[:, None]
-                    bad |= np.any((np.abs(a) <= L2 + clr) & (np.abs(b) <= W2 + clr), axis=1)
+                    dtr = dto[r][:, None]
+                    dx = (sm_ - st[k]) * np.maximum(1.0 - kr_[k] * 0.5 * (dm_ + dtr), 0.2)
+                    dy = dm_ - dtr
+                    cr, sr = c[r][:, None], s_[r][:, None]
+                    a = dx * cr + dy * sr
+                    b = -dx * sr + dy * cr
+                    bad[r] |= np.any((np.abs(a) <= L2 + clr) & (np.abs(b) <= W2 + clr), axis=1)
                 for u, w in corners:
                     dc = dto + u * s_ + w * c
-                    sc = st[k] + (u * c - w * s_) / scale
-                    bad |= (dc > np.interp(sc, st, dl) - edm) | (dc < -np.interp(sc, st, dr) + edm)
+                    # st 는 0 부터 ds 간격 균일 격자: 인덱스·가중치를 한 번 구해 모든 표에 쓴다 (np.interp 와 같은 값, 끝은 고정)
+                    x = np.clip((st[kk] + (u * c - w * s_) / scale) / ds, 0.0, N - 1)
+                    i0 = np.minimum(x.astype(int), N - 2)
+                    f = x - i0
+                    v = [t[i0] * (1.0 - f) + t[i0 + 1] * f for t in tab]
+                    bad |= (dc > v[0] - edm) | (dc < -v[1] + edm)
                     if self.wall_dist is not None:
-                        P = np.stack([np.interp(sc, st, gx_) + dc * np.interp(sc, st, nx_),
-                                      np.interp(sc, st, gy_) + dc * np.interp(sc, st, ny_)], axis=1)
+                        P = np.stack([v[2] + dc * v[4], v[3] + dc * v[5]], axis=1)
                         bad |= self.map_wall_distance(P) < edm
                 return bad
 
             ii, jj = np.nonzero(np.abs(dg[None, :] - dg[:, None]) <= max_slope * ds + 1e-9)
+            # 양 끝 칸이 이미 막힌 (room < edm) 전이는 DP 가 쓰지 않으므로 검사하지 않는다
+            free = room >= edm
+            kk, tt = np.nonzero(free[1:N - 1][:, ii] & free[2:N][:, jj])
+            kk = kk + 2
             E = np.zeros((N, D, D), dtype=bool)
-            for k in range(2, N):
-                E[k, ii, jj] = hit(k, dg[ii], dg[jj])
-            E1 = hit(1, np.full(D, d0), dg)
+            E[kk, ii[tt], jj[tt]] = hit(kk, dg[ii[tt]], dg[jj[tt]])
+            E1 = hit(np.ones(D, dtype=int), np.full(D, d0), dg)
             return E1, E
 
         def heading_dp(edm, max_slope, E1, E):
