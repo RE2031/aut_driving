@@ -350,6 +350,7 @@ class MPCNode(Node):
         self.rejoin_heading_tol = float(gp("rejoin_heading_tolerance"))
         self.kappa_smooth = max(int(gp("path_kappa_smooth_points")) // 2 * 2 + 1, 1)
         self.cmd_accel = float(gp("speed_cmd_accel"))
+        self.clear_straight_speed_bonus = max(0.0, float(gp("clear_straight_speed_bonus")))
         self.cmd_decel = float(gp("speed_cmd_decel"))
         self.avoid_dec = float(gp("avoid_approach_decel"))
         self.avoid_max_speed = float(gp("avoid_max_speed"))
@@ -528,6 +529,11 @@ class MPCNode(Node):
 
         # ---------- 후보 경로 안전 점검 ----------
         lidar_ego = self.lidar_in_current_pose()
+        if self.clear_straight_speed_bonus > 0.0:
+            normal_target = v_target
+            v_target = min(safety_cap, self.clear_straight_target(win, path, obs, lidar_ego, v_target))
+            if v_target > normal_target or self.prev_speed_cmd > self.settings.max_speed:
+                safety_cap = min(safety_cap, v_target)
         steer_cmd, global_paths, best_idx, path_clear = self.run_candidate_mpc(state, path, v_target, lidar_ego)
         dt_cmd = min(max(time.monotonic() - self.last_steer_update, 0.0), 0.1)
         speed_cmd = self.rate_limited_speed(v_target, safety_cap, dt_cmd)
@@ -1255,6 +1261,28 @@ class MPCNode(Node):
         kappa = np.convolve(np.pad(kappa, w // 2, mode='edge'), np.ones(w) / w, mode='valid')
         return psi, kappa
 
+    def clear_straight_target(self, win, path, obs, points, target):
+        if (self.mode != FOLLOW or obs['s'].size or self.recovering or self.plan_infeasible
+                or self.plan_flipped or self.ay_max <= 0.0
+                or win['v_race'] < self.settings.max_speed - 0.05
+                or abs(win['psi_err']) > 0.08 or abs(win['d_ego']) > 0.10
+                or not points.size or time.monotonic() - self.last_scan_received_at > 0.10):
+            return target
+        ahead = (win['s'] >= -0.25) & (win['s'] <= 3.0)
+        if not ahead.any() or np.max(np.abs(win['kappa'][ahead])) > 0.07:
+            return target
+        blocked = (points[:, 0] > 0.0) & (points[:, 0] < 7.0) & (np.abs(points[:, 1]) < 0.50)
+        if blocked.any():
+            return target
+
+        # Raise only the plateau of the speed profile. Keep braking for the
+        # upcoming corners and use the original avoidance target on exit.
+        _, curvature = self.path_heading_curvature(path)
+        speeds = np.where(path['v_prof'] >= self.settings.max_speed - 0.05,
+                          self.settings.max_speed + self.clear_straight_speed_bonus, path['v_prof'])
+        speeds = np.minimum(speeds, np.sqrt(self.ay_max / np.maximum(np.abs(curvature), 1e-4)))
+        return max(target, float(np.sqrt(np.min(speeds ** 2 + 2.0 * self.dec_max * path['cum']))))
+
     def path_speed_limit(self, path):
         """
         활성 경로(회피 경로 포함)의 곡률로 정한 속도 한계를 앞쪽 제동거리까지 고려해 지금 낼 수 있는 속도.
@@ -1613,6 +1641,7 @@ class MPCNode(Node):
         dp("rejoin_heading_tolerance", 3.2)
         dp("path_kappa_smooth_points", 5)
         dp("speed_cmd_accel", 100.0)
+        dp("clear_straight_speed_bonus", 0.0)
         dp("speed_cmd_decel", 1000.0)
         dp("avoid_approach_decel", 1000.0)
         dp("avoid_max_speed", 0.0)
