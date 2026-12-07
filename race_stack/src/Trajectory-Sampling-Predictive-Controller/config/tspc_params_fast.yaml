@@ -206,10 +206,12 @@ tspc_node:
     # 시케인 복구 (2026-12-07, 개발 노트 chicane_recovery): 공칭/완화 해가 없을 때 쓰는 저속 복구 DP 에서
     #   차체를 경로 기울기 방향으로 돌린 실제 크기 직사각형으로 장애물 점(깊이 포함)·트랙 경계·맵 벽을 검사하고
     #   (여유 recovery_oriented_clearance), 상태에 진행 기울기를 넣어 조향 한계 곡률을 지킨다.
-    #   recovery_lookahead_distance > 0 이면 복구 중 Pure Pursuit 전방주시를 그 값으로 줄인다.
+    #   recovery_lookahead_distance > 0 이면 복구 중 Pure Pursuit 전방주시를
+    #   recovery_lookahead_distance + recovery_lookahead_speed_gain * v 로 줄인다 (복구가 고속에서 시작될 때 급조향 방지).
     recovery_oriented_check: false
     recovery_oriented_clearance: 0.04
     recovery_lookahead_distance: 0.0
+    recovery_lookahead_speed_gain: 0.0
     # 도달 범위 제약 (2026-12-04, 개발 노트 s_entry_reach): 계획 앞 plan_reach_horizon [m] 안에서 차가 지금 상태
     #   (속도, yaw rate, heading 오차)로 따라갈 수 없는 횡위치는 계획에서 막는다. 지연 plan_reach_delay [s] 동안은
     #   현재 곡률, 그 뒤는 최대 곡률 min(tan(max_steer)/wheelbase, plan_reach_ay_max/v^2). 범위를

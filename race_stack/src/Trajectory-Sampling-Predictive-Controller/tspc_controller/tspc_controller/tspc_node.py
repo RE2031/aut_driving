@@ -354,6 +354,7 @@ class MPCNode(Node):
         self.recover_oriented = bool(gp("recovery_oriented_check"))
         self.recover_oriented_clear = float(gp("recovery_oriented_clearance"))
         self.recover_lookahead = float(gp("recovery_lookahead_distance"))
+        self.recover_ld_gain = float(gp("recovery_lookahead_speed_gain"))
         self.reach_enable = bool(gp("plan_reach_enable"))
         self.reach_horizon = float(gp("plan_reach_horizon"))
         self.reach_delay = float(gp("plan_reach_delay"))
@@ -621,7 +622,9 @@ class MPCNode(Node):
             ld = self.lookahead + self.lookahead_gain * v
         ld = float(np.clip(ld, self.lookahead_min, self.lookahead_max))
         if self.recovering and self.recover_lookahead > 0.0:
-            ld = self.recover_lookahead      # 복구 중에는 경로를 바짝 따라가게 (멀리 보면 장애물 옆에서 미리 꺾는다)
+            # 복구 중에는 경로를 바짝 따라가게 (멀리 보면 장애물 옆에서 미리 꺾는다).
+            # 복구가 고속에서 시작될 수 있으므로 속도에 비례해 늘린다 (고속 + 짧은 전방주시 = 급조향 스핀)
+            ld = self.recover_lookahead + self.recover_ld_gain * v
         # 저속 회피용 PP 는 충분히 감속한 뒤에만 쓴다 (고속 PP 는 코너 안쪽을 가로질러 벽에 닿는다)
         use_pp = (self.recovering or (self.mode == AVOID and self.avoid_tracker == "pp")) \
             and self.current_speed <= self.avoid_tracker_max_v
@@ -2057,6 +2060,7 @@ class MPCNode(Node):
         dp("recovery_oriented_check", False)
         dp("recovery_oriented_clearance", 0.04)
         dp("recovery_lookahead_distance", 0.0)
+        dp("recovery_lookahead_speed_gain", 0.0)
         dp("plan_reach_enable", False)
         dp("plan_reach_horizon", 1.2)
         dp("plan_reach_delay", 0.1)
