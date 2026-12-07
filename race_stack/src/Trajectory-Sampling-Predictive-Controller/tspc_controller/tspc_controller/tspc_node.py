@@ -119,6 +119,8 @@ class MPCNode(Node):
         self.plan_d = None
         self.plan_min_clear = math.inf     # 직전 계획의 앞쪽 최소 여유 [m]
         self.plan_clear_all = math.inf     # 직전 계획 전체의 최소 여유 [m]
+        self.plan_phantom_dist = math.inf  # 계획이 가상(가려진) 장애물을 관통하는 첫 지점까지 거리 [m]
+        self.plan_tight_dist = math.inf    # 계획에서 여유가 clear 보다 작아지는 첫 지점까지 거리 [m]
         self.plan_relaxed = False          # 완화 조건으로 구한 계획인지
         self.plan_infeasible = False       # 이번 주기에 경로를 찾지 못했는지
         self.infeasible_count = 0
@@ -126,8 +128,6 @@ class MPCNode(Node):
         self.prev_speed_cmd = 0.0
         self.pose_hist = collections.deque(maxlen=60)   # (stamp, x, y, yaw): scan 시각의 자세를 찾는 데 사용
         self.recovering = False                          # 저속 복구 모드 (공칭 경로가 없을 때)
-        self.blocked_since = None                        # 정지 상태에서 모든 후보가 막히기 시작한 시각
-        self.reverse_until = 0.0                         # 후진 탈출 종료 시각
         self.fan_checks = 0                # 안전층 점검 횟수 / PP 조향을 다른 후보로 바꾼 횟수 (진단용)
         self.fan_overrides = 0
 
@@ -331,6 +331,10 @@ class MPCNode(Node):
         self.clear_speed_gain = float(gp("clearance_speed_gain"))
         self.follow_clearance = float(gp("follow_ignore_clearance"))
         self.free_clear = float(gp("avoid_free_clearance"))
+        self.tight_ahead = bool(gp("avoid_tight_ahead"))
+        # 곡률이 avoid_sharp_kappa 이상인 급커브(헤어핀)에서는 회피 횡가속도 한계를 avoid_sharp_lat_accel 로 (0 = 끔)
+        self.tight_kappa = float(gp("avoid_sharp_kappa"))
+        self.tight_kappa_ay = float(gp("avoid_sharp_lat_accel"))
         # 안전층 차체 상자 [뒤 x0, 앞 x1] (pose 기준). 비우면 기존 원(collision_radius) 검사.
         # 시뮬레이터 충돌 상자: 라이다(앞 0.27 m) 중심 ±(lf+lr)/2 -> [0.105, 0.435], 폭 = veh_width
         sb = [float(v) for v in gp("safety_box_x")]
@@ -338,6 +342,36 @@ class MPCNode(Node):
         self.box_margin = float(gp("safety_box_margin"))
         self.w_inside = float(gp("plan_w_inside"))
         self.inside_range = float(gp("plan_inside_range"))
+        # 가려진 뒤쪽 대비: 보이는 장애물 점 뒤 plan_phantom_gaps [m] 에 같은 d 의 가상 장애물이 있다고 보고
+        # (그 자리가 라이다로 안 보일 때만) soft 여유 비용만 더한다. 뒤에 공간이 넓은 쪽으로 피하게 해서
+        # 1 m 간격 시케인에서 두 번째 장애물이 늦게 보여 막판에 좌우가 뒤집히는 충돌을 줄인다. 빈 배열 = 끔
+        self.phantom_gaps = [float(v) for v in gp("plan_phantom_gaps") if float(v) > 0.0]
+        self.phantom_w = float(gp("plan_phantom_weight"))
+        self.phantom_tol = math.radians(float(gp("plan_phantom_bearing_tol")))
+        # 계획이 가상 장애물을 관통하면 그 지점에서 이 속도가 되도록 감속 [m/s] (0 = 끔)
+        self.phantom_speed = float(gp("plan_phantom_speed"))
+        self.phantom_dec = float(gp("plan_phantom_decel"))     # 0 = avoid_approach_decel
+        self.phantom_lead = float(gp("plan_phantom_lead"))     # 가상 장애물보다 이만큼 앞에서 목표 속도 [m]
+        # 가상 장애물 자리에서 좁은 쪽 벽까지 거리가 이보다 작을 때만 가상 장애물을 둔다 [m] (0 = 항상)
+        self.phantom_narrow = float(gp("plan_phantom_narrow"))
+        # 회피 중 현재 조향 유지 궤적 검사 거리 = clip(v * time, min, max) [m] (min 0 = 끔)
+        self.rollout_min = float(gp("safety_rollout_min"))
+        # 회피 중 경로 곡률 속도 한계의 제동 가정 [m/s^2] (0 = speed_dec_max 그대로)
+        self.avoid_path_dec = float(gp("avoid_path_decel"))
+        # 어렵지 않은 회피(avoid_hard() 거짓)에서 쓰는 감속 가정 [m/s^2] (0 = 위 값 그대로 항상 사용)
+        self.easy_dec = float(gp("avoid_easy_approach_decel"))
+        self.easy_path_dec = float(gp("avoid_easy_path_decel"))
+        self.rollout_max = float(gp("safety_rollout_max"))
+        self.rollout_time = float(gp("safety_rollout_time"))
+        # 이미 차체 상자가 장애물에 safety_box_margin 보다 가까이 붙어 멈췄을 때(데드락), 간격이 지금보다
+        # stuck_escape_tol 이상 줄지 않는 전진 궤적은 허용해 빠져나오게 한다 (0 = 끔). 후진은 하지 않는다.
+        self.escape_tol = float(gp("stuck_escape_tol"))
+        # 회피 중 후보 궤적 예측에 조향 변화율 한계를 반영 (저속으로 기어가며 덜 꺾인 조향으로 파고드는 것 방지)
+        self.steer_ramp = bool(gp("safety_steer_ramp"))
+        # 막혀 정지하면 이 시간 동안 후보 조향을 전 범위로 넓힌다 (0 = 끔)
+        self.escape_fan_time = float(gp("stuck_escape_fan_time"))
+        self.escape_fan_until = 0.0
+        self.box_floor = math.inf
         self.avoid_curve_ay = float(gp("avoid_curve_lat_accel"))
         # 곡률을 볼 범위: 장애물 앞 1 m ~ 뒤 avoid_curve_ahead [m] (헤어핀 입구 장애물이 헤어핀 곡률을 보게)
         self.avoid_curve_ahead = float(gp("avoid_curve_ahead"))
@@ -345,9 +379,6 @@ class MPCNode(Node):
         self.clear_speed_gain_hard = self.clear_speed_gain if hg < 0.0 else hg
         self.stop_after = max(int(gp("plan_stop_after_infeasible")), 1)
         self.recover_enable = bool(gp("recovery_enable"))
-        self.stuck_reverse_speed = float(gp("stuck_reverse_speed"))
-        self.stuck_time = float(gp("stuck_time"))
-        self.reverse_duration = float(gp("stuck_reverse_duration"))
         self.offline_speed = float(gp("offline_speed_limit"))
         self.offline_dist = float(gp("offline_distance"))
         self.offline_heading = math.radians(float(gp("offline_heading_deg")))
@@ -571,14 +602,26 @@ class MPCNode(Node):
                 m = (win['s'] >= s_o - 1.0) & (win['s'] <= s_o + self.avoid_curve_ahead)
                 k_o = float(np.max(np.abs(win['kappa'][m]))) if np.any(m) else 0.0
                 # 하한은 min_speed (예전엔 avoid_tight_speed 라서 tight 를 올리면 헤어핀에서도 그 속도로 들어갔다)
-                v_avoid = min(v_avoid, max(math.sqrt(self.avoid_curve_ay / max(k_o, 1e-3)), self.settings.min_speed))
-            v_av = math.sqrt(v_avoid ** 2 + 2.0 * self.avoid_dec * gap) if math.isfinite(gap) else math.inf
+                ay_o = self.avoid_curve_ay
+                if self.tight_kappa > 0.0 and k_o >= self.tight_kappa:
+                    ay_o = min(ay_o, self.tight_kappa_ay)   # 헤어핀 같은 급커브는 더 낮은 횡가속도로
+                v_avoid = min(v_avoid, max(math.sqrt(ay_o / max(k_o, 1e-3)), self.settings.min_speed))
+            a_dec = self.avoid_dec if self.avoid_hard() else (self.easy_dec if self.easy_dec > 0.0 else self.avoid_dec)
+            v_av = math.sqrt(v_avoid ** 2 + 2.0 * a_dec * gap) if math.isfinite(gap) else math.inf
             if self.free_clear > 0.0 and self.plan_clear_all >= self.free_clear and not self.plan_relaxed:
                 # 계획 경로 전체가 장애물에서 free_clear 이상 떨어져 있으면 회피 감속 없이 경로 곡률 한계만 적용
                 v_av = math.inf
             v_target = min(v_race, v_av, v_lim)
             if self.plan_min_clear < self.clear or self.plan_relaxed:
                 v_target = min(v_target, self.tight_speed)
+            if self.tight_ahead and math.isfinite(self.plan_tight_dist):
+                # 빠듯한 틈이 1.5 m 보다 멀리 있어도 그 지점에서 tight_speed 가 되도록 미리 감속
+                v_target = min(v_target, math.sqrt(self.tight_speed ** 2 + 2.0 * a_dec
+                                                   * max(self.plan_tight_dist - self.veh_front, 0.0)))
+            if self.phantom_speed > 0.0 and math.isfinite(self.plan_phantom_dist):
+                a_ph = self.phantom_dec if self.phantom_dec > 0.0 else self.avoid_dec
+                v_target = min(v_target, math.sqrt(self.phantom_speed ** 2 + 2.0 * a_ph * max(
+                    self.plan_phantom_dist - self.veh_front - self.phantom_lead, 0.0)))
             if self.plan_relaxed and self.relaxed_speed > 0.0:
                 # 완화 조건(여유 절반, 기울기 1.6배)으로만 풀린 빠듯한 경로는 더 느리게
                 v_target = min(v_target, self.relaxed_speed)
@@ -628,21 +671,10 @@ class MPCNode(Node):
                 self.get_logger().error(
                     "All sampled trajectories are in collision; stopping until a clear path is available.")
             self.all_candidates_blocked = True
-            # 정지한 채 계속 막혀 있으면(장애물/벽에 바짝 붙은 데드락) 잠깐 후진해서 빠져나온다
-            if self.stuck_reverse_speed > 0.0 and abs(self.current_speed) < 0.1:
-                tnow = time.monotonic()
-                if self.blocked_since is None:
-                    self.blocked_since = tnow
-                elif tnow - self.blocked_since > self.stuck_time:
-                    self.reverse_until = tnow + self.reverse_duration
-                    self.blocked_since = None
-                    self.get_logger().warn(f"Stuck for {self.stuck_time:.1f} s: reversing {self.reverse_duration:.1f} s")
+            if abs(self.current_speed) < 0.3:
+                self.escape_fan_until = time.monotonic() + self.escape_fan_time
         else:
             self.all_candidates_blocked = False
-            self.blocked_since = None
-        if time.monotonic() < self.reverse_until and self.mode != STOP:
-            steer_cmd = 0.0
-            speed_cmd = -self.stuck_reverse_speed
 
         # 조향 저역통과 + 변화율 제한
         now = time.monotonic()
@@ -654,6 +686,8 @@ class MPCNode(Node):
         self.prev_steer = steer_cmd
         self.last_steer_update = now
 
+        # 후진 금지 원칙: 어떤 경우에도 음수(후진) 속도 명령을 내지 않는다
+        speed_cmd = max(float(speed_cmd), 0.0)
         self.drive_msg.drive.steering_angle = steer_cmd
         self.prev_speed_cmd = speed_cmd
         self.drive_msg.drive.speed = (-1.0 if self.use_real else 1.0) * speed_cmd
@@ -956,6 +990,42 @@ class MPCNode(Node):
         for key in dead:
             del self.mem[key]
 
+    def phantom_obstacles(self, win, obs, H):
+        """보이는 장애물 점 (s, d) 뒤 phantom_gaps 위치 중 라이다로 가려진 곳을 가상 장애물 점으로 돌려준다."""
+        empty = {'s': np.zeros(0), 'd': np.zeros(0)}
+        sel = obs['s'] > 0.0
+        if not np.any(sel):
+            return empty
+        ps = np.concatenate([obs['s'][sel] + g for g in self.phantom_gaps])
+        pd = np.concatenate([obs['d'][sel] for _ in self.phantom_gaps])
+        keep = ps < H
+        ps, pd = ps[keep], pd[keep]
+        s_win = win['s']
+        if self.phantom_narrow > 0.0 and ps.size:
+            # 가상 장애물 자리에서 한쪽 벽까지 공간이 좁을 때(=그 자리에 장애물이 있으면 한쪽이 막힘)만 쓴다
+            room = np.minimum(np.interp(ps, s_win, win['dl']) - pd, np.interp(ps, s_win, win['dr']) + pd)
+            keep = room < self.phantom_narrow
+            ps, pd = ps[keep], pd[keep]
+        if ps.size == 0:
+            return empty
+        gx = np.interp(ps, s_win, win['xy'][:, 0]) + pd * np.interp(ps, s_win, win['nrm'][:, 0])
+        gy = np.interp(ps, s_win, win['xy'][:, 1]) + pd * np.interp(ps, s_win, win['nrm'][:, 1])
+        c, sn = math.cos(self.current_yaw), math.sin(self.current_yaw)
+        dx, dy = gx - self.current_x, gy - self.current_y
+        lx = c * dx + sn * dy - self.lidar_x_offset            # 라이다 기준
+        ly = -sn * dx + c * dy
+        pts = self.lidar_local
+        if pts.shape[0] == 0:
+            return {'s': ps, 'd': pd}
+        la = np.arctan2(pts[:, 1], pts[:, 0] - self.lidar_x_offset)
+        lr = np.hypot(pts[:, 0] - self.lidar_x_offset, pts[:, 1])
+        pa = np.arctan2(ly, lx)
+        pr = np.hypot(lx, ly)
+        dang = np.abs(np.arctan2(np.sin(pa[:, None] - la[None, :]), np.cos(pa[:, None] - la[None, :])))
+        # 같은 방위에서 가상 점보다 0.3 m 이상 앞에 라이다 점이 있으면 가려진 것
+        blocked = np.any((dang < self.phantom_tol) & (lr[None, :] < pr[:, None] - 0.3), axis=1)
+        return {'s': ps[blocked], 'd': pd[blocked]}
+
     def memory_obstacles(self, win):
         """확정된 메모리 점들을 ego 기준 (s, d) 로 돌려준다."""
         if not self.mem:
@@ -994,6 +1064,9 @@ class MPCNode(Node):
             self.plan_d = None
             self.plan_min_clear = math.inf
             self.plan_clear_all = math.inf
+            self.plan_tight_dist = math.inf
+            self.plan_phantom_dist = math.inf
+            self.phantom_n = 0
             self.plan_relaxed = False
             self.plan_infeasible = False
             self.infeasible_count = 0
@@ -1042,16 +1115,17 @@ class MPCNode(Node):
         node_cost = self.w_off * dg[None, :] ** 2 + self.w_clear * np.maximum(edge_soft - room, 0.0) ** 2
 
         # --- 장애물 (station 별 횡방향 여유) ---
-        def make_clear_map(s_front, s_rear, depth):
+        def make_clear_map(s_front, s_rear, depth, o=None):
             """station 별, 횡오프셋 별 '차체 가장자리 ~ 가장 가까운 장애물 점' 거리.
             차가 station st 에 있을 때 [st - s_rear, st + s_front] 를 차지한다고 본다."""
+            o = obs if o is None else o
             cm = np.full((N, D), np.inf)
-            if obs['s'].size:
+            if o['s'].size:
                 # 장애물 점은 보이는 면뿐이므로 진행 방향 뒤쪽으로 depth 만큼 이어져 있다고 본다
-                lo = obs['s'] - s_front
-                hi = obs['s'] + s_rear + depth
+                lo = o['s'] - s_front
+                hi = o['s'] + s_rear + depth
                 occ = (st[:, None] >= lo[None, :]) & (st[:, None] <= hi[None, :])   # (N, M)
-                gap = np.abs(dg[:, None] - obs['d'][None, :]) - vh                    # (D, M)
+                gap = np.abs(dg[:, None] - o['d'][None, :]) - vh                      # (D, M)
                 for k in range(N):
                     m = occ[k]
                     if np.any(m):
@@ -1073,6 +1147,16 @@ class MPCNode(Node):
                               & (st[:, None] <= obs['s'][None, :] + self.inside_range), axis=1)
             kap_i = np.interp(st, s_win, win['kappa'])
             node_cost = node_cost - (self.w_inside * kap_i * near_obs)[:, None] * dg[None, :]
+
+        self.phantom_n = 0
+        ph_map = None
+        if self.phantom_gaps and obs['s'].size and self.phantom_w > 0.0:
+            ph = self.phantom_obstacles(win, obs, H)
+            self.phantom_n = ph['s'].size
+            if ph['s'].size:
+                ph_map = make_clear_map(self.veh_front + self.s_margin, self.veh_rear + self.s_margin,
+                                        self.obs_depth, ph)
+                node_cost = node_cost + self.phantom_w * self.w_clear * np.maximum(clear_soft - ph_map, 0.0) ** 2
 
         # --- 직전 계획과의 일관성 (좌/우 선택이 매 주기 바뀌지 않도록) ---
         valid = np.zeros(N, dtype=bool)
@@ -1255,6 +1339,16 @@ class MPCNode(Node):
         # 계획 전체 구간의 최소 여유 (장애물에서 충분히 떨어져 지나가면 회피 감속을 생략하는 데 사용)
         call = clear_map[np.arange(1, N), cidx[1:]]
         self.plan_clear_all = float(np.min(call)) if call.size else math.inf
+        # 여유가 목표(clear)보다 작은 첫 station 까지 거리 (빠듯한 틈 앞에서 미리 감속하는 데 사용)
+        tight = np.nonzero(call < self.clear)[0]
+        self.plan_tight_dist = float(st[1:][tight[0]]) if tight.size else math.inf
+        # 계획이 가상(가려진) 장애물을 관통하는 첫 station 까지 거리 (보이는 순간 좌우를 바꿀 수 있게 미리 감속)
+        self.plan_phantom_dist = math.inf
+        if ph_map is not None:
+            pc = ph_map[np.arange(1, N), cidx[1:]]
+            self._dbg_phmin = float(np.min(pc)) if pc.size else math.inf
+            hit = np.nonzero(pc < 0.0)[0]
+            self.plan_phantom_dist = float(st[1:][hit[0]]) if hit.size else math.inf
 
         self.plan_s_g = (win['s_ego_g'] + st) % self.track_length
         self.plan_d = d_plan.copy()
@@ -1401,8 +1495,30 @@ class MPCNode(Node):
         ay = self.ay_max
         if self.mode == AVOID and self.avoid_ay_max > 0.0:
             ay = min(ay, self.avoid_ay_max)
+        if self.mode == AVOID and self.tight_kappa > 0.0:
+            ay = np.where(np.abs(kappa) >= self.tight_kappa, min(ay, self.tight_kappa_ay), ay)
         v_i = np.minimum(path['v_prof'], np.sqrt(ay / np.maximum(np.abs(kappa), 1e-4)))
-        return float(np.min(np.sqrt(v_i ** 2 + 2.0 * self.dec_max * path['cum'])))
+        dec = self.dec_max
+        if self.mode == AVOID and self.avoid_path_dec > 0.0:
+            if self.avoid_hard() or self.easy_path_dec <= 0.0:
+                dec = min(dec, self.avoid_path_dec)
+            else:
+                dec = min(dec, self.easy_path_dec)   # 회피 경로에서는 더 보수적인 제동 가정 (지연/추종 오차 대비)
+        return float(np.min(np.sqrt(v_i ** 2 + 2.0 * dec * path['cum'])))
+
+    def avoid_hard(self):
+        """어려운 회피 상황: 가려진 좁은 뒤쪽(가상 장애물), 완화 조건 계획, 막판 좌우 뒤집힘."""
+        return (getattr(self, 'phantom_n', 0) > 0 or self.plan_relaxed or self.plan_flipped)
+
+    def current_box_gap(self):
+        """현재 자세에서 차체 상자(safety_box)와 가장 가까운 LiDAR 점까지 거리 [m]."""
+        pts = self.lidar_local
+        if self.safety_box is None or pts.shape[0] == 0:
+            return math.inf
+        x0, x1, hw = self.safety_box
+        gx = np.maximum(np.maximum(x0 - pts[:, 0], pts[:, 0] - x1), 0.0)
+        gy = np.maximum(np.abs(pts[:, 1]) - hw, 0.0)
+        return float(np.min(np.hypot(gx, gy)))
 
     def box_collides(self, xs, ys, yaws, pts):
         """ego 좌표계 자세들 (xs, ys, yaws) 에서 차체 상자 [x0, x1] x [-w/2, w/2] 와 점 pts 의 거리가
@@ -1417,7 +1533,7 @@ class MPCNode(Node):
         ly = -sn * dx + c * dy
         gx = np.maximum(np.maximum(x0 - lx, lx - x1), 0.0)
         gy = np.maximum(np.abs(ly) - hw, 0.0)
-        return float(np.min(np.hypot(gx, gy))) < self.box_margin
+        return float(np.min(np.hypot(gx, gy))) < min(self.box_margin, self.box_floor)
 
     def path_collides(self, path):
         """활성 경로의 앞쪽 (v*safety_check_time + 0.5 m) 이 LiDAR 점과 collision_radius 이내로 지나가는지."""
@@ -1440,11 +1556,23 @@ class MPCNode(Node):
             if self.box_collides(np.r_[0.0, lx], np.r_[0.0, ly], np.r_[0.0, yw], pts):
                 return True
             # 조향이 이미 한계면 차는 경로보다 덜 돈다: 한계 조향을 유지한 궤적(정지거리 만큼)도 검사
-            if abs(self.path_steer) >= 0.95 * self.settings.max_steer:
+            # (회피 중에만. 레이스라인 추종 중 S자에서 잠깐 한계 조향이 걸릴 때 벽 쪽 궤적으로 오판하지 않게)
+            if self.mode == AVOID and abs(self.path_steer) >= 0.95 * self.settings.max_steer:
                 xs, ys, ys_yaw, _ = self.simulate_candidate(float(np.clip(self.path_steer, self.settings.min_steer,
                                                                           self.settings.max_steer)), self.current_speed)
                 cum = np.r_[0.0, np.cumsum(np.hypot(np.diff(xs), np.diff(ys)))]
                 k = cum <= dist
+                if self.box_collides(xs[k], ys[k], ys_yaw[k], pts):
+                    return True
+            if self.mode == AVOID and self.rollout_min > 0.0:
+                # 차는 계획 경로가 아니라 지금 조향대로 움직인다: 현재 조향을 유지한 짧은 궤적도 검사.
+                # 저속으로 기어가며 조향이 계획만큼 안 꺾여 장애물 모서리에 닿는 경우를 막는다.
+                d_r = float(np.clip(self.current_speed * self.rollout_time, self.rollout_min, self.rollout_max))
+                xs, ys, ys_yaw, _ = self.simulate_candidate(float(np.clip(self.prev_steer, self.settings.min_steer,
+                                                                          self.settings.max_steer)),
+                                                            max(self.current_speed, 0.5))
+                cum = np.r_[0.0, np.cumsum(np.hypot(np.diff(xs), np.diff(ys)))]
+                k = cum <= d_r
                 if self.box_collides(xs[k], ys[k], ys_yaw[k], pts):
                     return True
             return False
@@ -1532,6 +1660,9 @@ class MPCNode(Node):
             fan_half_angle = np.deg2rad(self.get_parameter("track_fan_half_angle_deg").value)
         lo, hi = self.settings.min_steer, self.settings.max_steer
         base = float(np.clip(self.path_steer, lo, hi))
+        if self.mode == AVOID and self.escape_fan_time > 0.0 and time.monotonic() < self.escape_fan_until:
+            # 막혀 정지한 직후: 계획 조향 주변만 보면 반대쪽 빈 공간을 못 찾으므로 조향 전 범위를 후보로
+            return np.concatenate(([base], np.linspace(lo, hi, 25)))
         fan = np.linspace(np.clip(base - fan_half_angle, lo, hi),
                           np.clip(base + fan_half_angle, lo, hi), num_candidates)
         return np.concatenate(([base], fan))
@@ -1551,7 +1682,14 @@ class MPCNode(Node):
         a = float(np.clip(2.0 * (v_target - self.current_speed),
                           -self.settings.max_accel, self.settings.max_accel))
         k = math.tan(steer_const) / self.settings.wheelbase
+        ramp = self.steer_ramp and self.mode == AVOID
+        st = float(self.prev_steer)
+        d_st = self.settings.max_steer_rate * dt
         for t in range(N):
+            if ramp:
+                # 조향은 즉시 바뀌지 않는다: 현재 조향에서 변화율 한계로 목표 조향까지 따라간다
+                st += float(np.clip(steer_const - st, -d_st, d_st))
+                k = math.tan(st) / self.settings.wheelbase
             v[t + 1] = np.clip(v[t] + a * dt, v_floor, self.settings.max_speed)
             x[t + 1] = x[t] + v[t + 1] * math.cos(yaw[t]) * dt
             y[t + 1] = y[t] + v[t + 1] * math.sin(yaw[t]) * dt
@@ -1610,6 +1748,13 @@ class MPCNode(Node):
         충돌하면 충돌하지 않는 후보 중 비용이 가장 작은 것을 고른다.
         """
         self.fan_checks += 1
+        self.box_floor = math.inf
+        if (self.escape_tol > 0.0 and self.mode == AVOID and self.safety_box is not None
+                and abs(self.current_speed) < 0.3):
+            g0 = self.current_box_gap()
+            if g0 < self.box_margin:
+                # 매 주기 tol 씩 깎여 조금씩 파고드는 것을 막기 위해 1 cm 아래로는 내려가지 않는다
+                self.box_floor = max(g0 - self.escape_tol, min(g0, 0.01))
         if self.safety_mode == "path" and not self.path_collides(path):
             # 계획 경로가 정지거리 안에서 안전하면 경로 추종 조향을 그대로 쓴다
             return float(self.path_steer), [], -1, True
@@ -1752,18 +1897,34 @@ class MPCNode(Node):
         dp("clearance_speed_gain", 0.0)
         dp("follow_ignore_clearance", 0.0)
         dp("avoid_free_clearance", 0.0)
+        dp("avoid_tight_ahead", False)
+        dp("avoid_sharp_kappa", 0.0)
+        dp("avoid_sharp_lat_accel", 4.0)
         dp("safety_box_x", [0.0])
         dp("safety_box_margin", 0.03)
         dp("plan_w_inside", 0.0)
         dp("plan_inside_range", 1.0)
+        dp("plan_phantom_gaps", [0.0])
+        dp("plan_phantom_weight", 1.0)
+        dp("plan_phantom_bearing_tol", 2.0)
+        dp("plan_phantom_speed", 0.0)
+        dp("plan_phantom_decel", 0.0)
+        dp("plan_phantom_lead", 0.0)
+        dp("plan_phantom_narrow", 0.0)
+        dp("safety_rollout_min", 0.0)
+        dp("avoid_path_decel", 0.0)
+        dp("avoid_easy_approach_decel", 0.0)
+        dp("avoid_easy_path_decel", 0.0)
+        dp("safety_rollout_max", 0.6)
+        dp("safety_rollout_time", 0.15)
+        dp("stuck_escape_tol", 0.0)
+        dp("safety_steer_ramp", False)
+        dp("stuck_escape_fan_time", 0.0)
         dp("avoid_curve_lat_accel", 0.0)
         dp("avoid_curve_ahead", 1.5)
         dp("clearance_speed_gain_hard", -1.0)
         dp("plan_stop_after_infeasible", 2)
         dp("recovery_enable", False)
-        dp("stuck_reverse_speed", 0.0)
-        dp("stuck_time", 1.0)
-        dp("stuck_reverse_duration", 0.6)
         dp("offline_speed_limit", 0.0)
         dp("offline_distance", 0.3)
         dp("offline_heading_deg", 20.0)
