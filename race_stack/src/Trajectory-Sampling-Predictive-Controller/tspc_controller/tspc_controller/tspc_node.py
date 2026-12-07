@@ -355,6 +355,7 @@ class MPCNode(Node):
         self.recover_oriented_clear = float(gp("recovery_oriented_clearance"))
         self.recover_lookahead = float(gp("recovery_lookahead_distance"))
         self.recover_ld_gain = float(gp("recovery_lookahead_speed_gain"))
+        self.recover_reach_oriented = bool(gp("recovery_oriented_reach_brake"))
         self.reach_enable = bool(gp("plan_reach_enable"))
         self.reach_horizon = float(gp("plan_reach_horizon"))
         self.reach_delay = float(gp("plan_reach_delay"))
@@ -1478,7 +1479,14 @@ class MPCNode(Node):
         if sol is None and reach_blk[0] is not None:
             # 도달 범위 안에는 공칭/완화/복구 해가 없다. 범위 밖(따라갈 수 없는) 해로 갈아타지 않고,
             # 범위 안에서 장애물·벽에 겹치지만 않는 해를 유지하며 제동한다.
-            sol = solve(0.0, 0.0, self.recover_slope)
+            if self.recover_oriented and self.recover_reach_oriented:
+                # 겹침도 방향 반영 차체로 본다 (레이스라인 평행 가정이면 비스듬한 차가 장애물로 곧장 간다)
+                no_smooth[0] = True
+                sol = heading_dp(0.0, self.recover_slope, *oriented_edges(0.0, 0.0, self.recover_slope))
+                if sol is None:
+                    no_smooth[0] = False
+            else:
+                sol = solve(0.0, 0.0, self.recover_slope)
             if sol is None:
                 # 범위 안에 그런 해도 없으면 범위 제약 없이 기존 단계를 다시 푼다 (제동은 유지)
                 reach_blk[0] = None
@@ -2076,6 +2084,7 @@ class MPCNode(Node):
         dp("recovery_oriented_clearance", 0.04)
         dp("recovery_lookahead_distance", 0.0)
         dp("recovery_lookahead_speed_gain", 0.0)
+        dp("recovery_oriented_reach_brake", False)
         dp("plan_reach_enable", False)
         dp("plan_reach_horizon", 1.2)
         dp("plan_reach_delay", 0.1)
