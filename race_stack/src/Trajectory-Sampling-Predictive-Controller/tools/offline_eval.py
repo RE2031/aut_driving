@@ -41,6 +41,9 @@ class Sink:
     def __init__(self):
         self.last = None
 
+    def get_subscription_count(self):
+        return 0
+
     def publish(self, msg):
         self.last = msg
 

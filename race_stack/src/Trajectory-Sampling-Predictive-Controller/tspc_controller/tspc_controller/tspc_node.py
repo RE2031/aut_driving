@@ -571,7 +571,8 @@ class MPCNode(Node):
         self.drive_pub.publish(self.drive_msg)
 
         # Publish visualization after the command so marker construction cannot delay it.
-        self.show_reference_traj(np.vstack((path['x'], path['y'])))
+        if self.ref_traj_pub.get_subscription_count():
+            self.show_reference_traj(np.vstack((path['x'], path['y'])))
 
         if now - self.last_log_time > 0.5:
             self.last_log_time = now
@@ -580,8 +581,10 @@ class MPCNode(Node):
                 f"v_cmd={speed_cmd:.2f} steer={steer_cmd:.3f} d_ego={win['d_ego']:.2f} "
                 f"obs_pts={obs['s'].size} wall_brakes={self.wall_brake_interventions}")
 
-        self.show_predicted_paths(global_paths, best_idx)
-        self.show_obstacles(win, obs)
+        if self.pred_path_pub.get_subscription_count():
+            self.show_predicted_paths(global_paths, best_idx)
+        if self.obs_pub.get_subscription_count():
+            self.show_obstacles(win, obs)
 
     def normalize_angle(self, angle):
         """Wrap angle to [-pi, pi]."""
