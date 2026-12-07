@@ -208,10 +208,11 @@ tspc_node:
     #   (여유 recovery_oriented_clearance), 상태에 진행 기울기를 넣어 조향 한계 곡률을 지킨다.
     #   recovery_lookahead_distance > 0 이면 복구 중 Pure Pursuit 전방주시를
     #   recovery_lookahead_distance + recovery_lookahead_speed_gain * v 로 줄인다 (복구가 고속에서 시작될 때 급조향 방지).
-    recovery_oriented_check: false
+    #   A/B (오프라인 300회, 장애물 1/3/5 x seed 0-99): 289 -> 294 완주, 새 실패 0, 최고 랩 변화 없음.
+    recovery_oriented_check: true
     recovery_oriented_clearance: 0.04
-    recovery_lookahead_distance: 0.0
-    recovery_lookahead_speed_gain: 0.0
+    recovery_lookahead_distance: 0.3
+    recovery_lookahead_speed_gain: 0.15
     # 도달 범위 제약 (2026-12-04, 개발 노트 s_entry_reach): 계획 앞 plan_reach_horizon [m] 안에서 차가 지금 상태
     #   (속도, yaw rate, heading 오차)로 따라갈 수 없는 횡위치는 계획에서 막는다. 지연 plan_reach_delay [s] 동안은
     #   현재 곡률, 그 뒤는 최대 곡률 min(tan(max_steer)/wheelbase, plan_reach_ay_max/v^2). 범위를
