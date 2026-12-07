@@ -351,6 +351,9 @@ class MPCNode(Node):
         self.recover_slope = float(gp("recovery_max_lateral_slope"))
         self.recover_clear_factor = float(gp("recovery_clearance_factor"))
         self.recover_footprint = float(gp("recovery_footprint_half"))
+        self.recover_oriented = bool(gp("recovery_oriented_check"))
+        self.recover_oriented_clear = float(gp("recovery_oriented_clearance"))
+        self.recover_lookahead = float(gp("recovery_lookahead_distance"))
         self.reach_enable = bool(gp("plan_reach_enable"))
         self.reach_horizon = float(gp("plan_reach_horizon"))
         self.reach_delay = float(gp("plan_reach_delay"))
@@ -617,6 +620,8 @@ class MPCNode(Node):
         else:
             ld = self.lookahead + self.lookahead_gain * v
         ld = float(np.clip(ld, self.lookahead_min, self.lookahead_max))
+        if self.recovering and self.recover_lookahead > 0.0:
+            ld = self.recover_lookahead      # 복구 중에는 경로를 바짝 따라가게 (멀리 보면 장애물 옆에서 미리 꺾는다)
         # 저속 회피용 PP 는 충분히 감속한 뒤에만 쓴다 (고속 PP 는 코너 안쪽을 가로질러 벽에 닿는다)
         use_pp = (self.recovering or (self.mode == AVOID and self.avoid_tracker == "pp")) \
             and self.current_speed <= self.avoid_tracker_max_v
@@ -1268,6 +1273,100 @@ class MPCNode(Node):
                     d0 = float(np.clip(dp0, dg[0], dg[-1]))
                     slope0 = float(np.interp(0.0, pr, np.gradient(pd, pr)))
 
+        def oriented_edges(clr, edm, max_slope):
+            """recovery_oriented_check: 전이(i -> j, station k)마다 차체를 그 기울기 방향으로 돌린 실제 크기
+            직사각형(길이 veh_length, 폭 veh_width)으로 보고 장애물 점(깊이 포함)·트랙 경계·맵 벽과 겹치는지.
+            DP 칸만 보는 검사는 차를 레이스라인과 평행하게 보므로, 1 m 간격 시케인처럼 차를 비스듬히 틀어야만
+            빠지는 배치를 막힌 것으로 본다. 반환: (첫 구간 금지 (D,), 전이 금지 (N, D, D))."""
+            L2 = 0.5 * self.settings.veh_length
+            W2 = vh
+            kr_ = np.interp(st, s_win, win['kappa'])
+            if obs['s'].size:
+                so = np.concatenate([obs['s'] + f * self.obs_depth for f in (0.0, 0.5, 1.0)])
+                do = np.tile(obs['d'], 3)
+            else:
+                so = do = np.zeros(0)
+            if self.wall_dist is not None:
+                gx_ = np.interp(st, s_win, win['xy'][:, 0]); gy_ = np.interp(st, s_win, win['xy'][:, 1])
+                nx_ = np.interp(st, s_win, win['nrm'][:, 0]); ny_ = np.interp(st, s_win, win['nrm'][:, 1])
+            corners = ((L2, W2), (L2, -W2), (-L2, W2), (-L2, -W2), (0.0, W2), (0.0, -W2))
+
+            def hit(k, dfrom, dto):
+                scale = np.maximum(1.0 - kr_[k] * dto, 0.2)
+                th = np.arctan((dto - dfrom) / ds / scale)
+                c, s_ = np.cos(th), np.sin(th)
+                bad = np.zeros(dto.size, dtype=bool)
+                m = np.abs(so - st[k]) < L2 + clr + 0.3
+                if np.any(m):
+                    sm_, dm_ = so[m][None, :], do[m][None, :]
+                    dx = (sm_ - st[k]) * np.maximum(1.0 - kr_[k] * 0.5 * (dm_ + dto[:, None]), 0.2)
+                    dy = dm_ - dto[:, None]
+                    a = dx * c[:, None] + dy * s_[:, None]
+                    b = -dx * s_[:, None] + dy * c[:, None]
+                    bad |= np.any((np.abs(a) <= L2 + clr) & (np.abs(b) <= W2 + clr), axis=1)
+                for u, w in corners:
+                    dc = dto + u * s_ + w * c
+                    sc = st[k] + (u * c - w * s_) / scale
+                    bad |= (dc > np.interp(sc, st, dl) - edm) | (dc < -np.interp(sc, st, dr) + edm)
+                    if self.wall_dist is not None:
+                        P = np.stack([np.interp(sc, st, gx_) + dc * np.interp(sc, st, nx_),
+                                      np.interp(sc, st, gy_) + dc * np.interp(sc, st, ny_)], axis=1)
+                        bad |= self.map_wall_distance(P) < edm
+                return bad
+
+            ii, jj = np.nonzero(np.abs(dg[None, :] - dg[:, None]) <= max_slope * ds + 1e-9)
+            E = np.zeros((N, D, D), dtype=bool)
+            for k in range(2, N):
+                E[k, ii, jj] = hit(k, dg[ii], dg[jj])
+            E1 = hit(1, np.full(D, d0), dg)
+            return E1, E
+
+        def heading_dp(edm, max_slope, E1, E):
+            """recovery 용 DP. 상태 = (횡위치 j, 들어온 기울기 칸 m). 차 곡률 ~ kappa_ref/(1-kappa_ref d) + d''
+            를 조향 한계 tan(max_steer)/wheelbase (+ 격자 반 칸 허용) 안으로 묶는다. 전이 금지는 E (방향 반영 차체 검사)."""
+            K = int(math.floor(max_slope * ds / self.DP_DD + 1e-9))
+            ms = np.arange(-K, K + 1)
+            M = ms.size
+            kmax = math.tan(self.settings.max_steer) / self.settings.wheelbase + 0.5 * self.DP_DD / ds ** 2
+            kr_ = np.interp(st, s_win, win['kappa'])
+            nb = room < edm
+            if reach_blk[0] is not None:
+                nb = nb | reach_blk[0]
+            jidx = np.arange(D)
+            def kcar(k, j_arr, dslope):
+                return kr_[k] / np.maximum(1.0 - kr_[k] * dg[j_arr], 0.2) + dslope / ds
+            # station 1: d0 -> dg[j]
+            C = np.full((D, M), np.inf)
+            sl1 = (dg - d0) / ds
+            m1 = np.rint((dg - d0) / self.DP_DD).astype(int)
+            ok = (np.abs(m1) <= K) & ~E1 & ~nb[1] & (np.abs(kcar(1, jidx, sl1 - slope0)) <= kmax)
+            C[jidx[ok], m1[ok] + K] = node_cost[1, ok] + self.w_slope * sl1[ok] ** 2
+            backs = []
+            dd = (ms[:, None] - ms[None, :]) * self.DP_DD / ds ** 2            # (M_b, M_a) d'' = 기울기 변화 / ds
+            JP = jidx[:, None] - ms[None, :]                                    # (D, M_b) 출발 칸
+            inb = (JP >= 0) & (JP < D)
+            JPc = np.clip(JP, 0, D - 1)
+            sl_cost = self.w_slope * (ms * self.DP_DD / ds) ** 2
+            for k in range(2, N):
+                kc = (kr_[k] / np.maximum(1.0 - kr_[k] * dg, 0.2))[:, None, None] + dd[None, :, :]   # (D, M_b, M_a)
+                prev = C[JPc]                                                   # (D, M_b, M_a)
+                prev = np.where((np.abs(kc) <= kmax) & inb[:, :, None], prev, np.inf)
+                arg = np.argmin(prev, axis=2)
+                best = np.take_along_axis(prev, arg[:, :, None], axis=2)[:, :, 0]
+                blk = ~inb | E[k, JPc, jidx[:, None]] | nb[k][:, None]
+                C = np.where(blk, np.inf, best + node_cost[k][:, None] + sl_cost[None, :])
+                backs.append(arg.astype(np.int16))
+            flat = int(np.argmin(C))
+            if not np.isfinite(C.flat[flat]):
+                return None
+            j, b = np.unravel_index(flat, C.shape)
+            path = np.zeros(N, dtype=np.int64); path[-1] = j
+            for k in range(N - 1, 1, -1):
+                a = backs[k - 2][j, b]
+                j = j - ms[b]; b = a
+                path[k - 1] = j
+            return dg[path], nb
+
         def solve(min_clear, edge_min, max_slope, cm=None):
             """hard 제약(최소 여유, 최대 횡기울기)을 주고 DP 를 푼다. 해가 없으면 None."""
             cm = clear_map if cm is None else cm
@@ -1335,14 +1434,27 @@ class MPCNode(Node):
             sol = solve(self.min_clear * self.relax_factor + hard_extra, self.edge_min * self.relax_factor + hard_extra,
                         self.max_slope * self.relax_slope)
             self.plan_relaxed = sol is not None
+        def recover_solve():
+            """저속 복구 해. recovery_oriented_check 면 방향 반영 차체 검사 + 조향 한계 DP(heading_dp),
+            아니면 짧은 점유(recovery_footprint_half) 근사로 기존 DP."""
+            edm = self.edge_min * self.recover_clear_factor
+            if self.recover_oriented:
+                no_smooth[0] = True
+                eb = oriented_edges(self.recover_oriented_clear, edm, self.recover_slope)
+                r = heading_dp(edm, self.recover_slope, *eb)
+                if r is None:
+                    no_smooth[0] = False
+                return r
+            return solve(self.min_clear * self.recover_clear_factor, edm, self.recover_slope,
+                         make_clear_map(self.recover_footprint, 0.0))
+
+        no_smooth = [False]
         recovering = False
         if sol is None and self.recover_enable:
             # 저속 복구: 속도 비례 여유 없이 크게 완화한 조건으로 다시 풀고 recover_speed 로 빠져나간다
             # 저속에서는 차를 짧은 점유(진행 방향 ±recovery_footprint_half)로 근사한다. 1 m 간격 시케인처럼
             # 차를 비스듬히 틀어야만 빠져나가는 배치도 통과할 수 있게. 실제 충돌은 안전층(fan)이 따로 점검한다.
-            cm_r = make_clear_map(self.recover_footprint, 0.0)
-            sol = solve(self.min_clear * self.recover_clear_factor, self.edge_min * self.recover_clear_factor,
-                        self.recover_slope, cm_r)
+            sol = recover_solve()
             recovering = sol is not None
         self.plan_reach_brake = False
         if sol is None and reach_blk[0] is not None:
@@ -1357,8 +1469,7 @@ class MPCNode(Node):
                     sol = solve(self.min_clear * self.relax_factor + hard_extra,
                                 self.edge_min * self.relax_factor + hard_extra, self.max_slope * self.relax_slope)
                 if sol is None and self.recover_enable:
-                    sol = solve(self.min_clear * self.recover_clear_factor, self.edge_min * self.recover_clear_factor,
-                                self.recover_slope, make_clear_map(self.recover_footprint, 0.0))
+                    sol = recover_solve()
             self.plan_reach_brake = sol is not None
         if sol is not None and recovering != self.recovering:
             self.get_logger().info("Recovery mode " + ("ON (low-speed)" if recovering else "OFF"))
@@ -1385,7 +1496,7 @@ class MPCNode(Node):
 
         # 가벼운 평활화 (제약을 깨면 원래 해 사용). lattice 해는 이미 매끄럽다.
         sm = d_plan.copy()
-        for _ in range(0 if used_lattice else self.smooth_passes):
+        for _ in range(0 if (used_lattice or no_smooth[0]) else self.smooth_passes):
             sm[1:-1] = 0.25 * sm[:-2] + 0.5 * sm[1:-1] + 0.25 * sm[2:]
         sm_idx = np.clip(np.rint((sm - dg[0]) / self.DP_DD).astype(int), 0, D - 1)
         if not np.any(blocked[np.arange(1, N), sm_idx[1:]]):
@@ -1943,6 +2054,9 @@ class MPCNode(Node):
         dp("recovery_max_lateral_slope", 1.5)
         dp("recovery_clearance_factor", 0.5)
         dp("recovery_footprint_half", 0.12)
+        dp("recovery_oriented_check", False)
+        dp("recovery_oriented_clearance", 0.04)
+        dp("recovery_lookahead_distance", 0.0)
         dp("plan_reach_enable", False)
         dp("plan_reach_horizon", 1.2)
         dp("plan_reach_delay", 0.1)
