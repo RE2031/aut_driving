@@ -216,6 +216,10 @@ tspc_node:
     # recovery_oriented_reach_brake: 도달 범위 제동 중 범위 안 비상 해도 방향 반영 차체(여유 0)로 검사한다
     #   (꺼지면 레이스라인 평행 가정 DP: 비스듬히 선 차가 다음 장애물로 곧장 가는 해를 고를 수 있다).
     recovery_oriented_reach_brake: true
+    # recovery_speed: 복구 모드 속도 상한 [m/s] (노드 기본 1.0). 2 m 간격 엇갈린 장애물 쌍(seed 2026 5랩)에서
+    #   1.0 이면 약 3 s 동안 기어가 랩이 2.5 s 느려진다. A/B (오프라인 300회): 297 -> 297, 새 실패 0.
+    #   pf+노이즈 seed 2026 장애물 5개 3회: 17랩 충돌 0, 5랩 13.3-13.5 s -> 11.8-12.3 s, 복구 중 loop_hz 38 이상.
+    recovery_speed: 2.0
     # 도달 범위 제약 (2026-12-04, 개발 노트 s_entry_reach): 계획 앞 plan_reach_horizon [m] 안에서 차가 지금 상태
     #   (속도, yaw rate, heading 오차)로 따라갈 수 없는 횡위치는 계획에서 막는다. 지연 plan_reach_delay [s] 동안은
     #   현재 곡률, 그 뒤는 최대 곡률 min(tan(max_steer)/wheelbase, plan_reach_ay_max/v^2). 범위를
