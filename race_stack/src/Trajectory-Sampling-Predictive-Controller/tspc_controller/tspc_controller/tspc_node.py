@@ -125,6 +125,8 @@ class MPCNode(Node):
         self.prev_speed_cmd = 0.0
         self.pose_hist = collections.deque(maxlen=60)   # (stamp, x, y, yaw): scan 시각의 자세를 찾는 데 사용
         self.recovering = False                          # 저속 복구 모드 (공칭 경로가 없을 때)
+        self.blocked_since = None                        # 정지 상태에서 모든 후보가 막히기 시작한 시각
+        self.reverse_until = 0.0                         # 후진 탈출 종료 시각
         self.fan_checks = 0                # 안전층 점검 횟수 / PP 조향을 다른 후보로 바꾼 횟수 (진단용)
         self.fan_overrides = 0
 
@@ -311,6 +313,9 @@ class MPCNode(Node):
         self.clear_speed_gain_hard = self.clear_speed_gain if hg < 0.0 else hg
         self.stop_after = max(int(gp("plan_stop_after_infeasible")), 1)
         self.recover_enable = bool(gp("recovery_enable"))
+        self.stuck_reverse_speed = float(gp("stuck_reverse_speed"))
+        self.stuck_time = float(gp("stuck_time"))
+        self.reverse_duration = float(gp("stuck_reverse_duration"))
         self.offline_speed = float(gp("offline_speed_limit"))
         self.offline_dist = float(gp("offline_distance"))
         self.offline_heading = math.radians(float(gp("offline_heading_deg")))
@@ -560,8 +565,21 @@ class MPCNode(Node):
                 self.get_logger().error(
                     "All sampled trajectories are in collision; stopping until a clear path is available.")
             self.all_candidates_blocked = True
+            # 정지한 채 계속 막혀 있으면(장애물/벽에 바짝 붙은 데드락) 잠깐 후진해서 빠져나온다
+            if self.stuck_reverse_speed > 0.0 and abs(self.current_speed) < 0.1:
+                tnow = time.monotonic()
+                if self.blocked_since is None:
+                    self.blocked_since = tnow
+                elif tnow - self.blocked_since > self.stuck_time:
+                    self.reverse_until = tnow + self.reverse_duration
+                    self.blocked_since = None
+                    self.get_logger().warn(f"Stuck for {self.stuck_time:.1f} s: reversing {self.reverse_duration:.1f} s")
         else:
             self.all_candidates_blocked = False
+            self.blocked_since = None
+        if time.monotonic() < self.reverse_until and self.mode != STOP:
+            steer_cmd = 0.0
+            speed_cmd = -self.stuck_reverse_speed
 
         # 조향 저역통과 + 변화율 제한
         now = time.monotonic()
@@ -1491,10 +1509,13 @@ class MPCNode(Node):
         dp("avoid_curve_lat_accel", 0.0)
         dp("clearance_speed_gain_hard", -1.0)
         dp("plan_stop_after_infeasible", 2)
+        dp("recovery_enable", False)
+        dp("stuck_reverse_speed", 0.0)
+        dp("stuck_time", 1.0)
+        dp("stuck_reverse_duration", 0.6)
         dp("offline_speed_limit", 0.0)
         dp("offline_distance", 0.3)
         dp("offline_heading_deg", 20.0)
-        dp("recovery_enable", False)
         dp("recovery_speed", 1.0)
         dp("recovery_max_lateral_slope", 1.5)
         dp("recovery_clearance_factor", 0.5)
