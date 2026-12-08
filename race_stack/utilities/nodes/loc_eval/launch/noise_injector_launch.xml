@@ -1,0 +1,11 @@
+<launch>
+  <!-- Development only: noisy copies of odometry/IMU for the EKF (see noise_injector_node.py).
+       Started by tools/run_trial.sh when NOISE=<level> is set; the race stack's launch
+       files are not involved. -->
+  <arg name="level" default="medium" description="off / low / medium / high" />
+  <arg name="seed" default="0" />
+  <node pkg="loc_eval" exec="noise_injector_node" name="noise_injector" output="screen">
+    <param name="level" value="$(var level)" />
+    <param name="seed" value="$(var seed)" />
+  </node>
+</launch>
