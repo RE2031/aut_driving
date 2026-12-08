@@ -5,7 +5,8 @@ particle_filter:
     odometry_topic: '/early_fusion/odom'
     # range data downsampling
     angle_step: 9
-    max_particles: 3000
+    # 3000 -> 1000 (2026-11-30): 1회 계산 23 ms -> 9 ms, 지연 25 -> 15 ms, 정확도도 좋아짐 (PF_FIXES.md)
+    max_particles: 1000
     squash_factor: 2.2
     # visualization
     viz: 1
@@ -29,6 +30,27 @@ particle_filter:
     motion_dispersion_theta: 0.10
     # sensor model variant, variant 2 good for rmgpu, 3 doesn't work for rmgpu
     rangelib_variant: 2
+
+    # ===== 2026-11-30 추가 (PF_FIXES.md 참고) =====
+    # 모션 모델 입력을 scan 시각 기준 odom 변화량으로 계산 (scan 과 odom 시각 맞춤)
+    sync_scan_odom: true
+    # MCL 결과(scan 시각)를 최신 odom 시각까지 odom 변화량으로 예측해서 발행 (지연 보상).
+    # 꺼 둠: TSPC 가 자체 지연 보상을 하므로 켜면 이중 보상 + LiDAR 정합이 어긋나 유령 장애물이 생겼다
+    predict_to_latest_odom: false
+    # 최신 odom 시각에서 발행 순간까지 EKF 속도/요레이트로 더 예측 (MCL 계산 시간 보상), stamp = 발행 시각.
+    # predict_to_latest_odom 이 켜져 있을 때만 동작. 같은 이유로 꺼 둠
+    predict_to_now: false
+    predict_max_time: 0.1
+    # 파티클 / 가짜 scan 시각화 주기 [Hz]. 추정 자세는 이와 상관없이 매번 발행
+    viz_rate: 10.0
+    # 모션 잡음을 이동량에 비례 (false 면 원래처럼 motion_dispersion_* 고정). 켜 보니 오차가 약간 늘어 꺼 둠
+    motion_noise_scaled: false
+    motion_noise_x_per_m: 0.1
+    motion_noise_y_per_m: 0.05
+    motion_noise_theta_per_rad: 0.2
+    motion_noise_theta_per_m: 0.05
+    # 2초마다 업데이트 주기 / 처리 시간 로그
+    log_timing: false
 
 map_server:
   ros__parameters:
