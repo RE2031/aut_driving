@@ -1,0 +1,3 @@
+tspc_node:
+  ros__parameters:
+    clear_straight_speed_bonus: 0.6

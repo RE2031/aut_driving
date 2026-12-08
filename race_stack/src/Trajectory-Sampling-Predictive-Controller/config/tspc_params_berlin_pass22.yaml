@@ -1,0 +1,14 @@
+tspc_node:
+  ros__parameters:
+    # Apply after tspc_params_fast.yaml. For the ROS simulator, also apply
+    # tspc_params_berlin_ros.yaml.
+    # Offline seed 1 with two obstacles per lap and ten laps: ten clean laps,
+    # best flying lap 11.88 s, median 12.64 s. The same run at the 7.0 m/s
+    # profile records 12.14 s and 12.96 s, and the no-obstacle floor is 8.96 s.
+    # The passing speed is 2.2 m/s: 3.0 m/s kept six laps clean and then hit a
+    # wall on lap 7 at s = 16.1 m. Not yet verified in the ROS bridge.
+    max_speed: 8.0
+    track_boundary_min_margin: 0.12
+    avoid_speed: 2.2
+    wall_brake_decel: 1.8
+    swept_lidar_brake: true

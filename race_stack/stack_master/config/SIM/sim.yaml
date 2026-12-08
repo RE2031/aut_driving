@@ -49,10 +49,10 @@ bridge:
     # opponent parameters
     num_agent: 1
 
-    # ego starting pose on map
-    sx: 0.5
-    sy: 1.25
-    stheta: -0.7
+    # ego starting pose on map (raceline waypoint 0 of berlin, same as the offline eval)
+    sx: 6.009
+    sy: -11.030
+    stheta: -1.718
 
     # opp starting pose on map
     sx1: 2.0

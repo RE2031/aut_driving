@@ -139,6 +139,8 @@ def draw(candidates, count, rng, track, wall_margin, size, min_obstacle_gap,
     same seed, same sequence of layouts. Returns the chosen candidates and the
     list of relaxations that were needed to fill the recipe.
     """
+    if count <= 0 or not candidates:
+        return [], []
     order = list(candidates)
     rng.shuffle(order)
     floor = min_obstacle_gap + size
@@ -148,7 +150,7 @@ def draw(candidates, count, rng, track, wall_margin, size, min_obstacle_gap,
     chosen = []
     relaxed = []
 
-    def fits(*cands):
+    def fits(*cands, arc_gap=s_gap):
         trial = chosen + list(cands)
         for a in range(len(trial)):
             for b in range(a + 1, len(trial)):
@@ -156,7 +158,7 @@ def draw(candidates, count, rng, track, wall_margin, size, min_obstacle_gap,
                     return False
         for new in cands:
             for old in chosen:
-                if abs(track.arc_delta(old.s, new.s)) < s_gap:
+                if abs(track.arc_delta(old.s, new.s)) < arc_gap:
                     return False
         return _corridor(trial, track, wall_margin) >= squeeze
 
@@ -183,13 +185,21 @@ def draw(candidates, count, rng, track, wall_margin, size, min_obstacle_gap,
             else:
                 relaxed.append(f'{slot.kind}: unfilled')
 
-    for cand in order:
-        if len(chosen) >= count:
-            break
-        if cand not in chosen and fits(cand):
-            chosen.append(cand)
+    def top_up(arc_gap):
+        for cand in order:
+            if len(chosen) == count:
+                break
+            if cand not in chosen and fits(cand, arc_gap=arc_gap):
+                chosen.append(cand)
 
-    return chosen[:count], relaxed
+    top_up(s_gap)
+    if len(chosen) < count and s_gap > 0.0:
+        # Arc spacing spreads the recipe over the lap. Only the physical gap
+        # and passable corridor are required when topping up a partial layout.
+        relaxed.append('spread: relaxed arc spacing for remaining obstacles')
+        top_up(0.0)
+
+    return chosen, relaxed
 
 
 def _band(candidates):

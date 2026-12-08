@@ -1,0 +1,15 @@
+tspc_node:
+  ros__parameters:
+    # Overlay for the Berlin ROS simulator with ground-truth odometry.
+    max_speed: 3.2
+    min_speed: 0.65
+    speed_ay_max: 2.8
+    speed_cmd_accel: 3.0
+    track_boundary_min_margin: 0.12
+    steer_lookahead_time: 0.0
+    steer_filter_alpha: 0.55
+    understeer_gain: 0.008
+    avoid_approach_decel: 2.5
+    avoid_max_speed: 1.65
+    avoid_tight_speed: 0.75
+    wall_brake_decel: 1.8
