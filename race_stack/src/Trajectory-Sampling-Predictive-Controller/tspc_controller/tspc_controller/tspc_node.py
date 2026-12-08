@@ -263,6 +263,9 @@ class MPCNode(Node):
         # 차체 가장자리 ~ 트랙 경계 사이 간격: 최소 / 원하는 값
         self.edge_min = float(gp("track_boundary_min_margin"))
         self.edge_soft = max(float(gp("track_boundary_margin")), self.edge_min)
+        # 커브 안쪽 경계 여유를 곡률 1 [1/m] 당 늘리는 양 [m] (0 = 끔)
+        self.inner_margin_k = float(gp("track_inner_margin_per_kappa"))
+        self.inner_margin_mode = str(gp("track_inner_margin_mode")).lower()
         self.s_margin = float(gp("avoid_longitudinal_margin"))
         self.collision_radius = self.veh_half + float(gp("collision_margin"))
         self.safety_min_speed = float(gp("safety_min_rollout_speed"))
@@ -837,6 +840,12 @@ class MPCNode(Node):
         room_l = dl[:, None] - vh - dg[None, :]               # 차 왼쪽 가장자리 ~ 왼쪽 경계
         room_r = dr[:, None] - vh + dg[None, :]
         room = np.minimum(room_l, room_r)
+        room_in = room
+        if self.inner_margin_k > 0.0:
+            # 급커브 안쪽 경계는 곡률에 비례해 좁게 본다 (추종기가 커브 안쪽을 깎아 돌아 안쪽 벽에 닿는다)
+            kap = np.interp(st, s_win, win['kappa'])[:, None]
+            room_in = np.minimum(room_l - self.inner_margin_k * np.maximum(kap, 0.0),
+                                 room_r - self.inner_margin_k * np.maximum(-kap, 0.0))
         if self.wall_dist is not None:
             # 맵의 실제 벽까지 거리로도 제한 (d_left/d_right 가 실제 벽과 어긋난 구간 대비)
             gx = np.interp(st, s_win, win['xy'][:, 0])
@@ -845,13 +854,18 @@ class MPCNode(Node):
             ny = np.interp(st, s_win, win['nrm'][:, 1])
             P = np.stack([(gx[:, None] + dg[None, :] * nx[:, None]).ravel(),
                           (gy[:, None] + dg[None, :] * ny[:, None]).ravel()], axis=1)
-            room = np.minimum(room, self.map_wall_distance(P).reshape(N, D) - vh)
+            wd = self.map_wall_distance(P).reshape(N, D) - vh
+            room = np.minimum(room, wd)
+            room_in = np.minimum(room_in, wd)
+        # 곡률 여유를 hard 제약(과 좁은 틈 판정)에만 쓸지, 경로 비용에도 쓸지
+        room_soft = room if self.inner_margin_mode == "hard" else room_in
+        room = room_in
         # 속도가 빠를수록 추종 오차가 커지므로 요구 여유를 늘린다
         extra = self.clear_speed_gain * max(self.current_speed, 0.0)            # soft 여유 증가분
         hard_extra = self.clear_speed_gain_hard * max(self.current_speed, 0.0)  # hard 여유 증가분
         edge_soft = self.edge_soft + extra
         clear_soft = self.clear + extra
-        node_cost = self.w_off * dg[None, :] ** 2 + self.w_clear * np.maximum(edge_soft - room, 0.0) ** 2
+        node_cost = self.w_off * dg[None, :] ** 2 + self.w_clear * np.maximum(edge_soft - room_soft, 0.0) ** 2
 
         # --- 장애물 (station 별 횡방향 여유) ---
         def make_clear_map(s_half, depth):
@@ -1481,6 +1495,8 @@ class MPCNode(Node):
         dp("avoid_prefer_gap_width", 0.0)
         dp("track_boundary_margin", 0.20)
         dp("track_boundary_min_margin", 0.05)
+        dp("track_inner_margin_per_kappa", 0.0)
+        dp("track_inner_margin_mode", "all")
         dp("avoid_longitudinal_margin", 0.05)
         dp("plan_ds", 0.2)
         dp("plan_max_lateral_slope", 0.6)
