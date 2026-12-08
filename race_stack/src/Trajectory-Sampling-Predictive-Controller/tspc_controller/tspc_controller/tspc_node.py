@@ -19,6 +19,118 @@ from geometry_msgs.msg import Point, PoseStamped
 from sensor_msgs.msg import LaserScan
 from visualization_msgs.msg import Marker, MarkerArray
 
+try:
+    from numba import njit as _njit
+    _HAVE_NUMBA = True
+except ImportError:                                   # numba 가 없으면 numpy 경로를 쓴다 (결과 같음)
+    _HAVE_NUMBA = False
+
+
+def _hit_kernel(kk, dfrom, dto, kr_, st, ds, so, do, L2, W2, clr, edm, cu, cw, dl, dr,
+                gx, gy, nx, ny, use_wall, grid, ox, oy, res):
+    """oriented_edges.hit 의 전이별 루프 판 (numba). 식과 계산 순서는 numpy 판과 같다."""
+    T = dto.shape[0]
+    N = st.shape[0]
+    bad = np.zeros(T, dtype=np.bool_)
+    thr = L2 + clr + 0.3
+    h = grid.shape[0]
+    w_ = grid.shape[1]
+    for t in range(T):
+        k = kk[t]
+        sc = max(1.0 - kr_[k] * dto[t], 0.2)
+        th = math.atan((dto[t] - dfrom[t]) / ds / sc)
+        c = math.cos(th)
+        s_ = math.sin(th)
+        hit = False
+        for p in range(so.shape[0]):
+            if abs(so[p] - st[k]) < thr:
+                dx = (so[p] - st[k]) * max(1.0 - kr_[k] * 0.5 * (do[p] + dto[t]), 0.2)
+                dy = do[p] - dto[t]
+                a = dx * c + dy * s_
+                b = -dx * s_ + dy * c
+                if abs(a) <= L2 + clr and abs(b) <= W2 + clr:
+                    hit = True
+                    break
+        if not hit:
+            for q in range(cu.shape[0]):
+                u = cu[q]
+                w = cw[q]
+                dc = dto[t] + u * s_ + w * c
+                x = (st[k] + (u * c - w * s_) / sc) / ds
+                x = min(max(x, 0.0), N - 1.0)
+                i0 = min(int(x), N - 2)
+                f = x - i0
+                vl = dl[i0] * (1.0 - f) + dl[i0 + 1] * f
+                vr = dr[i0] * (1.0 - f) + dr[i0 + 1] * f
+                if dc > vl - edm or dc < -vr + edm:
+                    hit = True
+                    break
+                if use_wall:
+                    px = (gx[i0] * (1.0 - f) + gx[i0 + 1] * f) + dc * (nx[i0] * (1.0 - f) + nx[i0 + 1] * f)
+                    py = (gy[i0] * (1.0 - f) + gy[i0 + 1] * f) + dc * (ny[i0] * (1.0 - f) + ny[i0 + 1] * f)
+                    col = int(math.floor((px - ox) / res))
+                    row = h - 1 - int(math.floor((py - oy) / res))
+                    dist = 0.0
+                    if col >= 0 and col < w_ and row >= 0 and row < h:
+                        dist = grid[row, col]
+                    if dist < edm:
+                        hit = True
+                        break
+        bad[t] = hit
+    return bad
+
+
+def _hdp_kernel(C, E, nb, inb, JPc, ms, dd, kr_, dg, kmax, node_cost, sl_cost, N):
+    """heading_dp 의 station 루프 판 (numba). argmin 은 numpy 처럼 첫 최솟값, 모두 inf 면 0."""
+    D = C.shape[0]
+    M = ms.shape[0]
+    backs = np.zeros((max(N - 2, 0), D, M), dtype=np.int16)
+    for k in range(2, N):
+        Cn = np.empty((D, M))
+        for j in range(D):
+            kb = kr_[k] / max(1.0 - kr_[k] * dg[j], 0.2)
+            for b in range(M):
+                best = np.inf
+                arg = 0
+                if inb[j, b]:
+                    i = JPc[j, b]
+                    for a in range(M):
+                        if abs(kb + dd[b, a]) <= kmax:
+                            v = C[i, a]
+                            if v < best:
+                                best = v
+                                arg = a
+                backs[k - 2, j, b] = arg
+                if (not inb[j, b]) or E[k, JPc[j, b], j] or nb[k, j]:
+                    Cn[j, b] = np.inf
+                else:
+                    Cn[j, b] = best + node_cost[k, j] + sl_cost[b]
+        C = Cn
+    return C, backs
+
+
+def _c(a, dt=np.float64):
+    return np.ascontiguousarray(a, dtype=dt)
+
+
+if _HAVE_NUMBA:
+    # 설치된 패키지로 import 되면 컴파일 결과를 디스크에 캐시한다. 오프라인 평가 도구처럼 파일을 동적으로
+    # 읽은 모듈(__name__ 이 '<...>')은 캐시를 다시 읽지 못하므로 캐시하지 않는다.
+    import sys as _sys
+    _NB_CACHE = __name__ in _sys.modules
+    try:
+        _hit_kernel = _njit(cache=_NB_CACHE)(_hit_kernel)
+        _hdp_kernel = _njit(cache=_NB_CACHE)(_hdp_kernel)
+        # 노드 시작 때 미리 컴파일한다 (주행 중 첫 복구에서 수 초 멈추지 않게). 실제 호출과 같은 타입으로.
+        _f1 = np.zeros(3); _b2 = np.zeros((3, 3), dtype=np.bool_)
+        _hit_kernel(np.array([1, 1, 1], dtype=np.int64), _f1, _f1, _f1, np.arange(3.0), 0.1, _f1, _f1,
+                    0.25, 0.15, 0.0, 0.0, _f1, _f1, _f1 + 1.0, _f1 + 1.0, _f1, _f1, _f1, _f1, True,
+                    np.ones((2, 2)), 0.0, 0.0, 1.0)
+        _hdp_kernel(np.zeros((3, 3)), np.zeros((3, 3, 3), dtype=np.bool_), _b2, ~_b2, np.zeros((3, 3), dtype=np.int64),
+                    np.array([-1, 0, 1], dtype=np.int64), np.zeros((3, 3)), _f1, _f1, 1.0, np.zeros((3, 3)), _f1, 3)
+    except Exception:                                 # 컴파일 실패 시 numpy 경로
+        _HAVE_NUMBA = False
+
 
 # 주행 모드 (로그/속도 결정용)
 FOLLOW = "FOLLOW"   # 레이스라인 추종 (기본)
@@ -1297,6 +1409,30 @@ class MPCNode(Node):
 
             tab = [dl, dr] + ([gx_, gy_, nx_, ny_] if self.wall_dist is not None else [])
 
+            if _HAVE_NUMBA:
+                _cu = np.array([u for u, _ in corners]); _cw = np.array([w for _, w in corners])
+                _uw = self.wall_dist is not None
+                _z = np.zeros(N)
+                _g = _c(self.wall_dist) if _uw else np.zeros((1, 1))
+                _o = self.map_origin if _uw else (0.0, 0.0)
+                _r = float(self.map_res) if _uw else 1.0
+                _sof, _dof = np.ascontiguousarray(so, dtype=np.float64), np.ascontiguousarray(do, dtype=np.float64)
+
+                def hit(kk, dfrom, dto):
+                    return _hit_kernel(np.ascontiguousarray(kk, dtype=np.int64), np.ascontiguousarray(dfrom, dtype=np.float64),
+                                       np.ascontiguousarray(dto, dtype=np.float64), _c(kr_), _c(st), float(ds), _sof, _dof,
+                                       float(L2), float(W2), float(clr), float(edm), _cu, _cw, _c(dl), _c(dr),
+                                       _c(gx_) if _uw else _z, _c(gy_) if _uw else _z, _c(nx_) if _uw else _z, _c(ny_) if _uw else _z,
+                                       _uw, _g, float(_o[0]), float(_o[1]), _r)
+                E = np.zeros((N, D, D), dtype=bool)
+                ii, jj = np.nonzero(np.abs(dg[None, :] - dg[:, None]) <= max_slope * ds + 1e-9)
+                free = room >= edm
+                kk, tt = np.nonzero(free[1:N - 1][:, ii] & free[2:N][:, jj])
+                kk = kk + 2
+                E[kk, ii[tt], jj[tt]] = hit(kk, dg[ii[tt]], dg[jj[tt]])
+                E1 = hit(np.ones(D, dtype=int), np.full(D, d0), dg)
+                return E1, E
+
             def hit(kk, dfrom, dto):
                 """전이 (station kk, dfrom -> dto) 들의 차체 겹침. 모두 같은 길이 (T,) 배열로 한꺼번에 계산."""
                 kr = kr_[kk]
@@ -1366,7 +1502,12 @@ class MPCNode(Node):
             inb = (JP >= 0) & (JP < D)
             JPc = np.clip(JP, 0, D - 1)
             sl_cost = self.w_slope * (ms * self.DP_DD / ds) ** 2
-            for k in range(2, N):
+            if _HAVE_NUMBA:
+                C, BK = _hdp_kernel(_c(C), np.ascontiguousarray(E, dtype=np.bool_), np.ascontiguousarray(nb, dtype=np.bool_),
+                                    np.ascontiguousarray(inb, dtype=np.bool_), _c(JPc, np.int64), _c(ms, np.int64), _c(dd), _c(kr_), _c(dg), float(kmax),
+                                    _c(node_cost), _c(sl_cost), int(N))
+                backs = list(BK)
+            for k in (range(2, N) if not _HAVE_NUMBA else ()):
                 kc = (kr_[k] / np.maximum(1.0 - kr_[k] * dg, 0.2))[:, None, None] + dd[None, :, :]   # (D, M_b, M_a)
                 prev = C[JPc]                                                   # (D, M_b, M_a)
                 prev = np.where((np.abs(kc) <= kmax) & inb[:, :, None], prev, np.inf)
