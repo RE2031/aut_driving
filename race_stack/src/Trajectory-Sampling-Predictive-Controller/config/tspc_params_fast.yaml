@@ -159,3 +159,5 @@ tspc_node:
     speed_dec_max: 7.0
     avoid_tracker: pp
     recovery_enable: true
+
+    control_rate: 50.0

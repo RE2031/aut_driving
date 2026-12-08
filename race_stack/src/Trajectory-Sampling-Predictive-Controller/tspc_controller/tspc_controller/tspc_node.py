@@ -134,9 +134,19 @@ class MPCNode(Node):
         drive_topic = "/drive"
 
         # Subscribers (속도는 같은 메시지에서 읽는다)
+        # control_rate > 0: pose 콜백은 최신 메시지만 저장하고, 제어는 고정 주기 타이머에서 돈다.
+        # (PF 모드처럼 pose 가 몰려 들어오면 큐 1 구독에서 대부분 덮어써져 제어 주기가 1/3 로 떨어진다)
+        self.control_rate = float(self.get_parameter("control_rate").value)
+        self.latest_pose = None
+        self.latest_pose_seq = 0
+        self.used_pose_seq = 0
+        pose_cb = self.store_pose if self.control_rate > 0.0 else self.pose_update
         self.pose_sub = self.create_subscription(
-            PoseStamped if self.use_real else Odometry, pose_topic, self.pose_update, 1)
-        self.lidar_sub = self.create_subscription(LaserScan, "/scan", self.lidar_callback, 10)
+            PoseStamped if self.use_real else Odometry, pose_topic, pose_cb, 5 if self.control_rate > 0.0 else 1)
+        # 노드는 pose 처리 시점의 최신 scan 하나만 쓴다. 큐가 길면 CPU 가 바쁠 때 밀린 scan 을 처리하느라
+        # pose 콜백이 굶어(큐 1이라 버려짐) 제어 주기가 크게 떨어진다 (실측: 48 Hz -> 14 Hz).
+        self.lidar_sub = self.create_subscription(
+            LaserScan, "/scan", self.lidar_callback, int(self.get_parameter("scan_queue_depth").value))
 
         # Publishers for drive commands and visualization markers
         self.drive_pub = self.create_publisher(AckermannDriveStamped, drive_topic, 1)
@@ -206,6 +216,9 @@ class MPCNode(Node):
         self.get_logger().info("Raceline-follow / DP obstacle-avoidance node initialized.")
         self.get_logger().info(
             f"Listening to state on {pose_topic}, LiDAR on /scan; publishing commands on {drive_topic}")
+        if self.control_rate > 0.0:
+            self.control_timer = self.create_timer(1.0 / self.control_rate, self.control_tick)
+            self.get_logger().info(f"Control loop on a {self.control_rate:.0f} Hz timer")
 
     # -----------------------------------------------------------
     # Parameters cache / raceline geometry
@@ -243,6 +256,11 @@ class MPCNode(Node):
         self.lidar_x_offset = float(gp("lidar_x_offset"))
         self.scan_range_limit = self.detect_distance + 1.0
         self.wall_margin = float(gp("track_wall_margin"))
+        self.log_timing = bool(gp("log_timing"))
+        vr = float(gp("viz_rate"))
+        self.viz_period = 1.0 / vr if vr > 0.0 else 0.0
+        self.last_viz = 0.0
+        self._timing = {'n': 0, 'sum': 0.0, 'max': 0.0, 't0': time.monotonic(), 'scans': 0}
         self.mem_time = float(gp("obstacle_memory_time"))
         self.use_map_filter = bool(gp("use_map_wall_filter"))
         self.map_wall_margin = float(gp("map_wall_margin"))
@@ -358,10 +376,24 @@ class MPCNode(Node):
     # -----------------------------------------------------------
     # Callbacks
     # -----------------------------------------------------------
+    def store_pose(self, pose_msg):
+        """pose 메시지는 저장만 한다 (제어는 control_tick)."""
+        self.latest_pose = pose_msg
+        self.latest_pose_seq += 1
+
+    def control_tick(self):
+        """고정 주기 제어: 새 pose 가 들어왔을 때만 계산한다."""
+        if self.latest_pose is None or self.latest_pose_seq == self.used_pose_seq:
+            return
+        self.used_pose_seq = self.latest_pose_seq
+        self.pose_update(self.latest_pose)
+
     def lidar_callback(self, scan_msg):
         """ Store the latest LaserScan. """
         self.last_scan = scan_msg
         self.scan_generation += 1
+        if self.log_timing:
+            self._timing['scans'] += 1
 
     def odometry_update(self, msg):
         """(호환용) 속도 갱신. pose_update 에서도 같은 메시지로 갱신한다."""
@@ -382,6 +414,24 @@ class MPCNode(Node):
         self.last_pose_for_speed = (now, x, y)
 
     def pose_update(self, pose_msg):
+        if not self.log_timing:
+            return self._pose_update(pose_msg)
+        t0 = time.perf_counter()
+        self._pose_update(pose_msg)
+        dt = time.perf_counter() - t0
+        st = self._timing
+        st['n'] += 1
+        st['sum'] += dt
+        st['max'] = max(st['max'], dt)
+        now = time.monotonic()
+        if now - st['t0'] >= 2.0:
+            span = now - st['t0']
+            self.get_logger().info(
+                f"[timing] pose_update {st['n'] / span:.1f} Hz, mean {st['sum'] / max(st['n'], 1) * 1000:.1f} ms, "
+                f"max {st['max'] * 1000:.1f} ms | scan cb {st['scans'] / span:.1f} Hz")
+            self._timing = {'n': 0, 'sum': 0.0, 'max': 0.0, 't0': now, 'scans': 0}
+
+    def _pose_update(self, pose_msg):
         """
         Pose 메시지마다:
         1) 레이스라인 윈도우 / 2) 장애물 메모리 갱신 / 3) DP 경로 계획
@@ -414,7 +464,11 @@ class MPCNode(Node):
 
         off, planned = self.plan_offsets(win, obs)
         path = self.build_active_path(win, off)
-        self.show_reference_traj(np.vstack((path['x'], path['y'])))
+        viz_now = time.monotonic()
+        do_viz = self.viz_period <= 0.0 or viz_now - self.last_viz >= self.viz_period
+        if do_viz:
+            self.last_viz = viz_now
+            self.show_reference_traj(np.vstack((path['x'], path['y'])))
 
         v = max(self.current_speed, 0.0)
         if self.mode == AVOID:
@@ -510,8 +564,10 @@ class MPCNode(Node):
                 f"v_cmd={speed_cmd:.2f} steer={steer_cmd:.3f} d_ego={win['d_ego']:.2f} "
                 f"obs_pts={obs['s'].size}")
 
-        self.show_predicted_paths(global_paths, best_idx)
-        self.show_obstacles(win, obs)
+        if do_viz:
+            # RViz 마커는 viz_rate 로만 발행 (매 주기 직렬화하면 실제 스택에서 제어 주기를 깎아 먹는다)
+            self.show_predicted_paths(global_paths, best_idx)
+            self.show_obstacles(win, obs)
 
     def normalize_angle(self, angle):
         """Wrap angle to [-pi, pi]."""
@@ -1359,6 +1415,10 @@ class MPCNode(Node):
         dp("obstacle_assumed_depth", 0.15)
         dp("track_half_width_default", 1.0)
         dp("track_wall_margin", 0.15)
+        dp("log_timing", False)
+        dp("scan_queue_depth", 1)
+        dp("viz_rate", 10.0)
+        dp("control_rate", 0.0)
         dp("use_map_wall_filter", True)
         dp("map_wall_margin", 0.12)
 
