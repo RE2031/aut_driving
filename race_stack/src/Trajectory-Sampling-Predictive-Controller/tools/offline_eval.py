@@ -41,6 +41,9 @@ class Sink:
     def publish(self, msg):
         self.last = msg
 
+    def get_subscription_count(self):
+        return 0
+
 
 def load_node_module(path):
     spec = importlib.util.spec_from_file_location('tspc_under_test', path)
