@@ -128,6 +128,9 @@ class MPCNode(Node):
         self.prev_speed_cmd = 0.0
         self.pose_hist = collections.deque(maxlen=60)   # (stamp, x, y, yaw): scan 시각의 자세를 찾는 데 사용
         self.recovering = False                          # 저속 복구 모드 (공칭 경로가 없을 때)
+        # [후진 탈출: 비활성] 아래 두 줄은 후진 탈출 블록(_pose_update)을 켤 때 함께 주석 해제
+        # self.blocked_since = None                      # 정지 상태에서 모든 후보가 막히기 시작한 시각
+        # self.reverse_until = 0.0                       # 후진 탈출 종료 시각
         self.fan_checks = 0                # 안전층 점검 횟수 / PP 조향을 다른 후보로 바꾼 횟수 (진단용)
         self.fan_overrides = 0
 
@@ -347,6 +350,10 @@ class MPCNode(Node):
         # 1 m 간격 시케인에서 두 번째 장애물이 늦게 보여 막판에 좌우가 뒤집히는 충돌을 줄인다. 빈 배열 = 끔
         self.phantom_gaps = [float(v) for v in gp("plan_phantom_gaps") if float(v) > 0.0]
         self.phantom_w = float(gp("plan_phantom_weight"))
+        self.phantom_hard = bool(gp("plan_phantom_hard"))
+        self.phantom_hard_min = float(gp("plan_phantom_hard_min"))
+        self.recover_keep_side = bool(gp("recovery_keep_side"))
+        self.recover_body_m = float(gp("recovery_body_margin"))   # < 0 이면 끔
         self.phantom_tol = math.radians(float(gp("plan_phantom_bearing_tol")))
         # 계획이 가상 장애물을 관통하면 그 지점에서 이 속도가 되도록 감속 [m/s] (0 = 끔)
         self.phantom_speed = float(gp("plan_phantom_speed"))
@@ -379,6 +386,10 @@ class MPCNode(Node):
         self.clear_speed_gain_hard = self.clear_speed_gain if hg < 0.0 else hg
         self.stop_after = max(int(gp("plan_stop_after_infeasible")), 1)
         self.recover_enable = bool(gp("recovery_enable"))
+        # [후진 탈출: 비활성]
+        # self.stuck_reverse_speed = float(gp("stuck_reverse_speed"))
+        # self.stuck_time = float(gp("stuck_time"))
+        # self.reverse_duration = float(gp("stuck_reverse_duration"))
         self.offline_speed = float(gp("offline_speed_limit"))
         self.offline_dist = float(gp("offline_distance"))
         self.offline_heading = math.radians(float(gp("offline_heading_deg")))
@@ -676,6 +687,32 @@ class MPCNode(Node):
         else:
             self.all_candidates_blocked = False
 
+        # 후진 금지 원칙: 기본 동작에서는 음수(후진) 속도 명령을 내지 않는다
+        speed_cmd = max(float(speed_cmd), 0.0)
+
+        # ===== [후진 탈출: 비활성] =====
+        # 후진 금지 원칙으로 꺼 둠. 기본 주행은 이 블록 없이 돈다(막히면 정지 유지).
+        # 켜려면 이 블록, __init__ / load_avoidance_parameters / setup_parameters 의 [후진 탈출] 줄,
+        # yaml 의 stuck_reverse_speed / stuck_time 줄의 주석을 함께 풀 것.
+        # 동작: 정지 상태에서 모든 후보가 막힌 채 stuck_time 이 지나면 stuck_reverse_duration 동안 조향 0 으로 후진.
+        # 주의: 장애물에 2 cm 이내로 붙은 상태에서 후진하다 닿은 사례가 있음 (시드 48, 76).
+        # if not path_clear and self.mode != STOP:
+        #     if self.stuck_reverse_speed > 0.0 and abs(self.current_speed) < 0.1:
+        #         tnow = time.monotonic()
+        #         if self.blocked_since is None:
+        #             self.blocked_since = tnow
+        #         elif tnow - self.blocked_since > self.stuck_time:
+        #             self.reverse_until = tnow + self.reverse_duration
+        #             self.blocked_since = None
+        #             self.get_logger().warn(
+        #                 f"Stuck for {self.stuck_time:.1f} s: reversing {self.reverse_duration:.1f} s")
+        # elif path_clear:
+        #     self.blocked_since = None
+        # if time.monotonic() < self.reverse_until and self.mode != STOP:
+        #     steer_cmd = 0.0
+        #     speed_cmd = -self.stuck_reverse_speed
+        # ===== [후진 탈출 끝] =====
+
         # 조향 저역통과 + 변화율 제한
         now = time.monotonic()
         elapsed = max(now - self.last_steer_update, 0.0)
@@ -686,8 +723,6 @@ class MPCNode(Node):
         self.prev_steer = steer_cmd
         self.last_steer_update = now
 
-        # 후진 금지 원칙: 어떤 경우에도 음수(후진) 속도 명령을 내지 않는다
-        speed_cmd = max(float(speed_cmd), 0.0)
         self.drive_msg.drive.steering_angle = steer_cmd
         self.prev_speed_cmd = speed_cmd
         self.drive_msg.drive.speed = (-1.0 if self.use_real else 1.0) * speed_cmd
@@ -1090,6 +1125,10 @@ class MPCNode(Node):
             kap = np.interp(st, s_win, win['kappa'])
             room_l = room_l - (self.edge_curv_gain * np.maximum(kap, 0.0))[:, None]
             room_r = room_r - (self.edge_curv_gain * np.maximum(-kap, 0.0))[:, None]
+        room_raw = np.minimum(room_l, room_r)       # 곡률 벽 여유 적용 전 (저속 복구용)
+        if self.edge_curv_gain > 0.0:
+            room_raw = np.minimum(room_l + (self.edge_curv_gain * np.maximum(kap, 0.0))[:, None],
+                                  room_r + (self.edge_curv_gain * np.maximum(-kap, 0.0))[:, None])
         room = np.minimum(room_l, room_r)
         # 커브 안쪽으로 옮겨 가는 기울기 한계 (station 별). 커브를 돌며 같은 쪽으로 횡이동하면 경로 곡률이
         # 레이스라인 곡률 + d'' 로 더해져 차의 최소 회전 반경(0.74 m)을 넘는다 (헤어핀 꼭짓점에서 안쪽 회피 실패)
@@ -1106,7 +1145,9 @@ class MPCNode(Node):
             ny = np.interp(st, s_win, win['nrm'][:, 1])
             P = np.stack([(gx[:, None] + dg[None, :] * nx[:, None]).ravel(),
                           (gy[:, None] + dg[None, :] * ny[:, None]).ravel()], axis=1)
-            room = np.minimum(room, self.map_wall_distance(P).reshape(N, D) - vh)
+            wall_room = self.map_wall_distance(P).reshape(N, D) - vh
+            room = np.minimum(room, wall_room)
+            room_raw = np.minimum(room_raw, wall_room)
         # 속도가 빠를수록 추종 오차가 커지므로 요구 여유를 늘린다
         extra = self.clear_speed_gain * max(self.current_speed, 0.0)            # soft 여유 증가분
         hard_extra = self.clear_speed_gain_hard * max(self.current_speed, 0.0)  # hard 여유 증가분
@@ -1157,6 +1198,16 @@ class MPCNode(Node):
                 ph_map = make_clear_map(self.veh_front + self.s_margin, self.veh_rear + self.s_margin,
                                         self.obs_depth, ph)
                 node_cost = node_cost + self.phantom_w * self.w_clear * np.maximum(clear_soft - ph_map, 0.0) ** 2
+                if self.phantom_hard:
+                    # 가려진 좁은 쪽 뒤의 가상 장애물을 hard 제약(최소 여유)에도 반영: 처음부터 넓은 쪽으로 계획.
+                    # 단, plan_phantom_hard_min 보다 먼 가상 장애물만. 가까이서 처음 보인 경우(헤어핀 뒤 등)까지
+                    # 막으면 이미 반대쪽으로 가던 차에 늦은 뒤집힘을 강요해 장애물 앞에서 멈춘다.
+                    # 복구 모드(cm_r)는 실제 장애물만 보므로, 가상 장애물 때문에 해가 없어져도 복구 경로는 남는다
+                    far = ph['s'] > self.phantom_hard_min
+                    if np.any(far):
+                        ph_far = {'s': ph['s'][far], 'd': ph['d'][far]}
+                        clear_map = np.minimum(clear_map, make_clear_map(
+                            self.veh_front + self.s_margin, self.veh_rear + self.s_margin, self.obs_depth, ph_far))
 
         # --- 직전 계획과의 일관성 (좌/우 선택이 매 주기 바뀌지 않도록) ---
         valid = np.zeros(N, dtype=bool)
@@ -1208,10 +1259,11 @@ class MPCNode(Node):
                     d0 = float(np.clip(dp0, dg[0], dg[-1]))
                     slope0 = float(np.interp(0.0, pr, np.gradient(pd, pr)))
 
-        def solve(min_clear, edge_min, max_slope, cm=None, extra=None):
+        def solve(min_clear, edge_min, max_slope, cm=None, extra=None, rm=None):
             """hard 제약(최소 여유, 최대 횡기울기)을 주고 DP 를 푼다. 해가 없으면 None."""
             cm = clear_map if cm is None else cm
-            blocked = (room < edge_min) | (cm < min_clear)
+            rm = room if rm is None else rm
+            blocked = (rm < edge_min) | (cm < min_clear)
             if extra is not None:
                 blocked = blocked | extra
             blocked[0] = False          # 현재 위치 station 은 제약하지 않는다 (이미 그 자리에 있음)
@@ -1297,8 +1349,21 @@ class MPCNode(Node):
             # 차를 비스듬히 틀어야만 빠져나가는 배치도 통과할 수 있게. 실제 충돌은 안전층(fan)이 따로 점검한다.
             f_shift = max(self.veh_front - 0.5 * self.settings.veh_length, 0.0)   # 앞 끝이 더 나간 만큼 앞으로 늘림
             cm_r = make_clear_map(self.recover_footprint + f_shift, self.recover_footprint, 0.0)
-            sol = solve(self.min_clear * self.recover_clear_factor, self.edge_min * self.recover_clear_factor,
-                        self.recover_slope, cm_r)
+            if self.recover_body_m >= 0.0 and self.safety_box is not None:
+                # 실제 차체(safety_box: pose 앞 x0~x1)를 그대로 점유로 쓴다. ±recovery_footprint_half 는 차체가
+                # pose 앞쪽에 있다는 것을 무시해, 앞부분이 아직 장애물 옆인데 되꺾는 경로를 만든다.
+                bx0, bx1, _ = self.safety_box
+                cm_r = make_clear_map(bx1 + self.recover_body_m, -bx0 + self.recover_body_m, 0.0)
+            sol = None
+            if self.recover_keep_side and commit_block is not None:
+                # 이미 장애물 옆/앞에서 고른 통과 쪽을 유지한다. 복구 모드 DP 는 차의 회전 반경을 모르므로
+                # 막판에 반대쪽으로 뒤집으면 차가 따라가지 못하고 장애물 정면에서 멈춘다 (헤어핀 연속 시케인).
+                # 저속이라 곡률 벽 여유(track_edge_curvature_gain)는 빼고 푼다.
+                sol = solve(self.min_clear * self.recover_clear_factor, self.edge_min * self.recover_clear_factor,
+                            self.recover_slope, cm_r, extra=commit_block, rm=room_raw)
+            if sol is None:
+                sol = solve(self.min_clear * self.recover_clear_factor, self.edge_min * self.recover_clear_factor,
+                            self.recover_slope, cm_r)
             recovering = sol is not None
         if sol is not None and recovering != self.recovering:
             self.get_logger().info("Recovery mode " + ("ON (low-speed)" if recovering else "OFF"))
@@ -1918,6 +1983,10 @@ class MPCNode(Node):
         dp("safety_rollout_max", 0.6)
         dp("safety_rollout_time", 0.15)
         dp("stuck_escape_tol", 0.0)
+        dp("plan_phantom_hard", False)
+        dp("plan_phantom_hard_min", 0.0)
+        dp("recovery_keep_side", False)
+        dp("recovery_body_margin", -1.0)
         dp("safety_steer_ramp", False)
         dp("stuck_escape_fan_time", 0.0)
         dp("avoid_curve_lat_accel", 0.0)
@@ -1925,6 +1994,10 @@ class MPCNode(Node):
         dp("clearance_speed_gain_hard", -1.0)
         dp("plan_stop_after_infeasible", 2)
         dp("recovery_enable", False)
+        # [후진 탈출: 비활성]
+        # dp("stuck_reverse_speed", 0.0)
+        # dp("stuck_time", 3.0)
+        # dp("stuck_reverse_duration", 0.6)
         dp("offline_speed_limit", 0.0)
         dp("offline_distance", 0.3)
         dp("offline_heading_deg", 20.0)
