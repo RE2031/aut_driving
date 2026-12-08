@@ -261,11 +261,13 @@ class MPCNode(Node):
         self.lidar_x_offset = float(gp("lidar_x_offset"))
         self.scan_range_limit = self.detect_distance + 1.0
         self.wall_margin = float(gp("track_wall_margin"))
+        self.strict_projection = bool(gp("obstacle_strict_projection"))
         self.log_timing = bool(gp("log_timing"))
         vr = float(gp("viz_rate"))
         self.viz_period = 1.0 / vr if vr > 0.0 else 0.0
         self.last_viz = 0.0
         self._timing = {'n': 0, 'sum': 0.0, 'max': 0.0, 't0': time.monotonic(), 'scans': 0}
+        self.wall_margin_range_gain = float(gp("wall_margin_range_gain"))
         self.mem_time = float(gp("obstacle_memory_time"))
         self.use_map_filter = bool(gp("use_map_wall_filter"))
         self.map_wall_margin = float(gp("map_wall_margin"))
@@ -691,11 +693,11 @@ class MPCNode(Node):
         dist[inside] = self.wall_dist[row[inside], col[inside]]
         return dist
 
-    def near_map_wall(self, P):
-        """전역 좌표 점들이 맵 벽에서 map_wall_margin 이내(또는 맵 밖)인지."""
+    def near_map_wall(self, P, extra=0.0):
+        """전역 좌표 점들이 맵 벽에서 map_wall_margin (+extra) 이내(또는 맵 밖)인지."""
         if self.wall_dist is None:
             return np.zeros(P.shape[0], dtype=bool)
-        return self.map_wall_distance(P) < self.map_wall_margin
+        return self.map_wall_distance(P) < self.map_wall_margin + extra
 
     def update_lidar_points(self):
         """최신 스캔을 ego 좌표계 (x 전방, y 좌측) 점들로 변환한다."""
@@ -767,9 +769,25 @@ class MPCNode(Node):
         along = np.sum(rel * win['tan'][k], axis=1)
         lat = np.sum(rel * win['nrm'][k], axis=1)
         s_p = win['s_rel'][k] + along - win['along_ego']
-        in_track = ((lat < win['dl'][k] - self.wall_margin)
-                    & (lat > -win['dr'][k] + self.wall_margin))
-        in_track &= ~self.near_map_wall(P)
+        # 위치 추정의 헤딩 오차는 거리에 비례해 점을 옆으로 민다 (PF: 4 deg 면 8 m 에서 ~0.56 m).
+        # 멀리 있는 점일수록 벽 판정 여유를 늘린다.
+        extra = self.wall_margin_range_gain * np.hypot(pts[:, 0] - self.lidar_x_offset, pts[:, 1])
+        in_track = ((lat < win['dl'][k] - self.wall_margin - extra)
+                    & (lat > -win['dr'][k] + self.wall_margin + extra))
+        in_track &= ~self.near_map_wall(P, extra)
+        if self.strict_projection:
+            # 트랙이 가깝게 접힌 곳에서는 차 옆/뒤의 벽 점이 윈도우 앞쪽의 다른 구간 웨이포인트에
+            # 더 가깝게 잡혀 '앞쪽 트랙 위 장애물'로 둔갑한다. 이런 점은 버린다:
+            #  - 투영점이 웨이포인트에서 진행 방향으로 크게 벗어남 (윈도우 끝 밖)
+            #  - 트랙 전체에서 가장 가까운 웨이포인트가 윈도우 안의 것보다 확실히 더 가까움 (다른 구간 소속)
+            in_track &= np.abs(along) <= 0.3
+            if np.any(in_track):
+                idx = np.nonzero(in_track)[0]
+                Wall = self.waypoints[:, 1:3]
+                dg2 = np.min(np.sum((P[idx, None, :] - Wall[None, :, :]) ** 2, axis=2), axis=1)
+                dw2 = np.sum(rel[idx] ** 2, axis=1)
+                bad = np.sqrt(dw2) - np.sqrt(dg2) > 0.05
+                in_track[idx[bad]] = False
         return s_p, lat, in_track
 
     def update_obstacle_memory(self, win):
@@ -1434,10 +1452,12 @@ class MPCNode(Node):
         dp("obstacle_assumed_depth", 0.15)
         dp("track_half_width_default", 1.0)
         dp("track_wall_margin", 0.15)
+        dp("obstacle_strict_projection", True)
         dp("log_timing", False)
         dp("scan_queue_depth", 1)
         dp("viz_rate", 10.0)
         dp("control_rate", 0.0)
+        dp("wall_margin_range_gain", 0.0)
         dp("use_map_wall_filter", True)
         dp("map_wall_margin", 0.12)
 

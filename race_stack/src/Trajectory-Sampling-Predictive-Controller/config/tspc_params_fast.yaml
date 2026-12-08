@@ -166,3 +166,5 @@ tspc_node:
     recovery_enable: true
 
     control_rate: 50.0
+    # 벽 필터 여유를 거리에 비례해 늘림 [m/m]. PF 헤딩 오차(수 도)로 먼 벽 점이 트랙 안에 찍히는 것 방지
+    wall_margin_range_gain: 0.05
