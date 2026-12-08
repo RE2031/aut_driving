@@ -147,6 +147,11 @@ tspc_node:
     path_kappa_smooth_points: 11
     speed_cmd_accel: 12.0
     understeer_gain: 0.02
+    # Stanley 예측에 odom 측정 요레이트(IMU, 지연 ~5 ms)를 쓰고, pose 지연(PF 모드 ~45 ms)만큼 더 앞을 본다.
+    # 조향 명령으로 계산한 요레이트는 미끄러질 때 틀리고, PF 헤딩은 늦어서 S자에서 늦게 꺾다 스핀했다
+    stanley_yaw_rate_source: "measured"
+    # 0.04 -> 0.03 (2026-11-30): PF 파티클 1000개로 PF 지연이 25 -> 15 ms 로 줄어서 (particle_filter/PF_FIXES.md)
+    pose_latency_time: 0.03
     avoid_approach_decel: 4.0
     speed_cmd_decel: 12.0
     clearance_speed_gain_hard: 0.0

@@ -242,6 +242,11 @@ class MPCNode(Node):
         self.understeer_gain = float(gp("understeer_gain"))
         self.kappa_preview_t = float(gp("kappa_preview_time"))
         self.steer_lookahead_t = float(gp("steer_lookahead_time"))
+        # pose 지연 보상 [s]: Stanley 예측 시간에 더한다 (PF 모드 odom pose 는 GT 보다 ~45 ms 늦음)
+        self.pose_latency_t = float(gp("pose_latency_time"))
+        # 예측에 쓰는 요레이트: command = v*tan(steer)/L, measured = odom twist.angular.z (IMU, 지연 거의 없음)
+        self.yaw_rate_measured = str(gp("stanley_yaw_rate_source")).lower() == "measured"
+        self.current_yaw_rate = None
         self.speed_lookahead_t = float(gp("speed_lookahead_time"))
         self.avoid_lookahead = float(gp("avoid_lookahead_distance"))
         self.avoid_lookahead_gain = float(gp("avoid_lookahead_speed_gain"))
@@ -309,6 +314,9 @@ class MPCNode(Node):
         self.recover_clear_factor = float(gp("recovery_clearance_factor"))
         self.recover_footprint = float(gp("recovery_footprint_half"))
         self.scan_pose_sync = bool(gp("scan_pose_sync"))
+        # scan 이 최신 pose 보다 늦을 때의 외삽: twist = odom 속도/요레이트, diff = 직전 pose 두 개의 차분
+        # (PF pose 는 떨려서 차분 외삽이 LiDAR 점을 흩뜨리고 유령 장애물을 만든다)
+        self.scan_pose_extrapolation = str(gp("scan_pose_extrapolation")).lower()
 
         self.ay_max = float(gp("speed_ay_max"))
         self.ax_max = float(gp("speed_ax_max"))
@@ -400,6 +408,7 @@ class MPCNode(Node):
         if not self.use_real:
             lin = msg.twist.twist.linear
             self.current_speed = math.hypot(lin.x, lin.y)
+            self.current_yaw_rate = float(msg.twist.twist.angular.z)
 
     def estimate_speed_from_pose(self, x, y):
         """실차 PoseStamped 에는 속도가 없으므로 위치 차분 + 저역통과로 추정한다."""
@@ -725,6 +734,11 @@ class MPCNode(Node):
         if t >= h[-1][0]:
             a, b = h[-2], h[-1]
             t = min(t, b[0] + 0.05)
+            if self.scan_pose_extrapolation == "twist" and self.current_yaw_rate is not None:
+                dt = t - b[0]
+                v, r = max(self.current_speed, 0.0), self.current_yaw_rate
+                yaw_m = b[3] + 0.5 * r * dt
+                return (b[1] + v * dt * math.cos(yaw_m), b[2] + v * dt * math.sin(yaw_m), b[3] + r * dt)
         elif t <= h[0][0]:
             return h[0][1:]
         else:
@@ -1187,8 +1201,11 @@ class MPCNode(Node):
         """
         v = max(self.current_speed, 0.0)
         L = self.settings.wheelbase
-        t = self.steer_lookahead_t
-        r = v * math.tan(self.prev_steer) / L
+        t = self.steer_lookahead_t + self.pose_latency_t
+        if self.yaw_rate_measured and self.current_yaw_rate is not None:
+            r = self.current_yaw_rate
+        else:
+            r = v * math.tan(self.prev_steer) / L
         yaw_p = self.current_yaw + r * t
         xm = self.current_x + v * t * math.cos(self.current_yaw + 0.5 * r * t)
         ym = self.current_y + v * t * math.sin(self.current_yaw + 0.5 * r * t)
@@ -1382,6 +1399,8 @@ class MPCNode(Node):
         dp("understeer_gain", 0.0)
         dp("kappa_preview_time", 0.0)
         dp("steer_lookahead_time", 0.0)
+        dp("pose_latency_time", 0.0)
+        dp("stanley_yaw_rate_source", "command")
         dp("speed_lookahead_time", 0.0)
         dp("avoid_lookahead_distance", 0.5)
         dp("avoid_lookahead_speed_gain", 0.15)
@@ -1448,6 +1467,7 @@ class MPCNode(Node):
         dp("recovery_clearance_factor", 0.5)
         dp("recovery_footprint_half", 0.12)
         dp("scan_pose_sync", True)
+        dp("scan_pose_extrapolation", "twist")
 
         # 속도 / 복귀
         dp("speed_ay_max", 0.0)
