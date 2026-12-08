@@ -165,6 +165,8 @@ tspc_node:
     avoid_tracker: pp
     recovery_enable: true
 
+    # 경로에서 offline_distance 이상 벗어나 있으면 이 속도로 제한 (실제 스택 출발 위치가 레이스라인에서 0.87 m)
+    offline_speed_limit: 2.0
     control_rate: 50.0
     # 벽 필터 여유를 거리에 비례해 늘림 [m/m]. PF 헤딩 오차(수 도)로 먼 벽 점이 트랙 안에 찍히는 것 방지
     wall_margin_range_gain: 0.05

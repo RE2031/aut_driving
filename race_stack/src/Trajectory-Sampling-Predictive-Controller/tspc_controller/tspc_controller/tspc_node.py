@@ -311,6 +311,9 @@ class MPCNode(Node):
         self.clear_speed_gain_hard = self.clear_speed_gain if hg < 0.0 else hg
         self.stop_after = max(int(gp("plan_stop_after_infeasible")), 1)
         self.recover_enable = bool(gp("recovery_enable"))
+        self.offline_speed = float(gp("offline_speed_limit"))
+        self.offline_dist = float(gp("offline_distance"))
+        self.offline_heading = math.radians(float(gp("offline_heading_deg")))
         self.recover_speed = float(gp("recovery_speed"))
         self.recover_slope = float(gp("recovery_max_lateral_slope"))
         self.recover_clear_factor = float(gp("recovery_clearance_factor"))
@@ -523,6 +526,13 @@ class MPCNode(Node):
             v_target = 0.0
         if self.recovering and self.mode != STOP:
             v_target = min(v_target, self.recover_speed)
+        if self.offline_speed > 0.0 and self.mode != STOP:
+            # 현재 따라가는 경로(회피 경로 포함)에서 크게 벗어나 있으면(출발 위치, 회피 중 밀림 등)
+            # 붙을 때까지 속도 제한. 고속으로 복귀하면 반대편으로 넘어가 벽에 닿는다.
+            dev = abs(win['d_ego'] - float(path['off'][0])) if len(path['off']) else abs(win['d_ego'])
+            off_heading = self.mode == FOLLOW and abs(win['psi_err']) > self.offline_heading
+            if dev > self.offline_dist or off_heading:
+                v_target = min(v_target, self.offline_speed)
         if self.plan_infeasible and self.mode != STOP:
             # 경로가 잠시 없을 때: 직전 계획을 유지하며 최대 감속 (바로 정지 명령을 내리면 급제동으로 불안정)
             v_target = min(v_target, max(self.current_speed - self.dec_max * 0.1, 0.0))
@@ -1481,6 +1491,9 @@ class MPCNode(Node):
         dp("avoid_curve_lat_accel", 0.0)
         dp("clearance_speed_gain_hard", -1.0)
         dp("plan_stop_after_infeasible", 2)
+        dp("offline_speed_limit", 0.0)
+        dp("offline_distance", 0.3)
+        dp("offline_heading_deg", 20.0)
         dp("recovery_enable", False)
         dp("recovery_speed", 1.0)
         dp("recovery_max_lateral_slope", 1.5)
