@@ -119,7 +119,7 @@ Each pose message runs this pipeline:
 | --- | --- | --- |
 | Speed | `speed_scale 0.25` (max ~2.6 m/s) | full raceline speed, lateral accel ≤ 8 m/s² |
 | Steering | Pure Pursuit | Stanley + delay compensation (0.04 s); Pure Pursuit while avoiding |
-| Avoidance speed | 1.5 m/s | 3.5 m/s (2.5 m/s in tight gaps), clearance grows with speed; approached with a 4 m/s² slow-down curve |
+| Avoidance speed | 1.5 m/s | 4.5 m/s, lowered to √(4 m/s² / curvature) where the obstacle sits on a curve (2.5 m/s floor, also used in tight gaps), clearance grows with speed; approached with a 4 m/s² slow-down curve |
 | Recovery mode | off | on |
 
 Every parameter is documented in Korean comments inside the YAML files. `tspc_params_fast.yaml` overrides values at the bottom of the file.

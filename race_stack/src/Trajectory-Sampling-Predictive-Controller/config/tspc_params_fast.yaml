@@ -132,6 +132,8 @@ tspc_node:
     # 구성: 장애물 없을 때 고속 추종(Stanley + 지연 보상) / 장애물 구간은 DP 회피 경로 + Pure Pursuit
     # 회피 속도는 G6 설정 (dev_notes/2026-12-04_회피속도_상향_G6_랩타임.md):
     #   avoid_speed 3.5, avoid_tight_speed 2.5 + 속도 비례 여유(clearance_speed_gain 0.04, hard 0.01)
+    # 2026-12-09: avoid_speed 4.5 + 장애물 위치 곡률 제한(avoid_curve_lat_accel 4.0)으로 상향
+    #   (dev_notes/2026-12-09_회피속도_4.5_곡률_제한.md). 회귀 56/64 → 57/64, best 중앙 10.50 → 10.32 s
     # 오프라인 평가(실제 스택 조건: 40ms 지연 + scan/pose 비동기, 랩 3개, 무작위 배치):
     #   장애물 없음 플라잉 랩 8.98 s, 장애물 1개 9.45 s, 3개 10.32 s, 5개 11.06 s (평균), 충돌 0/64
     speed_scale: 1.0
@@ -150,7 +152,10 @@ tspc_node:
     steer_lookahead_time: 0.04
     speed_ay_max: 8.0
     safety_mode: "path"
-    avoid_speed: 3.5
+    avoid_speed: 4.5
+    # 장애물이 놓인 곳의 곡률로 회피 속도를 sqrt(이 값/곡률)까지 낮춘다 (최저 avoid_tight_speed).
+    # 직선 쪽 회피는 빠르게, 헤어핀(곡률 ~1.05)은 2.5 m/s로 지나간다. 0 = 사용 안 함
+    avoid_curve_lat_accel: 4.0
     avoid_tight_speed: 2.5
     obstacle_detect_distance: 8.0
     clearance_speed_gain: 0.04
