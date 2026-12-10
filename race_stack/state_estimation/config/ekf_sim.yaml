@@ -76,7 +76,9 @@ ekf_filter_node:
 # sensor_msgs/Imu). To add an input, simply append the next number in the sequence to its "base" name, e.g., odom0,
 # odom1, twist0, twist1, imu0, imu1, imu2, etc. The value should be the topic name. These parameters obviously have no
 # default values, and must be specified.base_link → laser 관계를 /tf_static 또는 URDF로 명확히 지정
-        odom0: /car_state/odom_GT
+        # (2026-12-10) GT 사용 금지: 속도는 PF 추정 자세 차분(/pf/pose/odom twist, localize.yaml twist_from_pose)으로
+        # odom0: /car_state/odom_GT
+        odom0: /pf/pose/odom
 
 # Each sensor reading updates some or all of the filter's state. These options give you greater control over which
 # values from each measurement are fed to the filter. For example, if you have an odometry message as input, but only
@@ -161,11 +163,12 @@ ekf_filter_node:
         # twist0_nodelay: false
         # imu의 vaz(yaw rate)가 너무 많이 튀어서 false처리함(3,4)
         imu0: /vesc/sensors/imu/raw
+        # (2026-12-10) 가속도 ax 추가: PF 자세 차분 속도만으로는 EKF 속도가 GT 보다 120 ms 늦었다
         imu0_config: [false, false, false,
                       false,  false,  true,
                       false, false, false,
                       false,  false,  true,
-                      false,  false,  false]
+                      true,  false,  false]
         imu0_nodelay: false
         # imu0_differential: false
         imu0_relative: true

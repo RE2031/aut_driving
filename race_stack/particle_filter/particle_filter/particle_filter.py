@@ -89,6 +89,9 @@ class ParticleFiler(Node):
         self.declare_parameter('odometry_topic')
         # (2026-11-30 추가) 시각 동기화 / 지연 보상 / 시각화 주기 / 이동량 비례 모션 잡음
         self.declare_parameter('sync_scan_odom', True)
+        # (2026-12-10) PF 추정 자세의 변화로 속도를 계산해 /pf/pose/odom twist 에 싣는다 (EKF 속도 입력용, GT 대체)
+        self.declare_parameter('twist_from_pose', False)
+        self.declare_parameter('twist_window', 0.1)
         self.declare_parameter('predict_to_latest_odom', True)
         self.declare_parameter('predict_to_now', True)
         self.declare_parameter('predict_max_time', 0.1)
@@ -127,6 +130,11 @@ class ParticleFiler(Node):
 
         # scan 시각에 맞춘 odom 으로 MCL 을 돌리고, 결과를 최신 odom 시각까지 예측해서 발행
         self.SYNC_SCAN_ODOM = bool(self.get_parameter('sync_scan_odom').value)
+        self.TWIST_FROM_POSE = bool(self.get_parameter('twist_from_pose').value)
+        self.TWIST_WINDOW = float(self.get_parameter('twist_window').value)
+        self.pose_hist = collections.deque()      # (시각, x, y, 연속 theta): PF 추정 자세 이력
+        self.pf_twist = (0.0, 0.0, 0.0)           # 차체 기준 (vx, vy, yaw rate)
+        self.twist_hold_until = 0.0               # 자세 초기화 직후 수렴하는 동안은 속도 0 으로 둔다 (time.time 기준)
         self.PREDICT_TO_LATEST = bool(self.get_parameter('predict_to_latest_odom').value)
         # 최신 odom 시각에서 발행 순간(now)까지 EKF 속도/요레이트로 더 예측하고 stamp 를 now 로 찍는다
         self.PREDICT_TO_NOW = bool(self.get_parameter('predict_to_now').value)
@@ -313,10 +321,53 @@ class ParticleFiler(Node):
             odom.pose.pose.orientation = Utils.angle_to_quaternion(pose[2])
             cov_mat = np.cov(self.particles, rowvar=False, ddof=0, aweights=self.weights).flatten()
             odom.pose.covariance[:cov_mat.shape[0]] = cov_mat
-            odom.twist.twist.linear.x = self.current_speed
+            if self.TWIST_FROM_POSE:
+                odom.child_frame_id = 'car_state/base_link'
+                odom.twist.twist.linear.x = self.pf_twist[0]
+                odom.twist.twist.linear.y = self.pf_twist[1]
+                odom.twist.twist.angular.z = self.pf_twist[2]
+                tc = [0.0] * 36
+                tc[0] = tc[7] = 0.002     # vx, vy 분산 [m^2/s^2]. 0.05 는 EKF 가 220 ms 늦게 따라감
+                tc[35] = 0.1
+                for i in (14, 21, 28):
+                    tc[i] = 1e3
+                odom.twist.covariance = tc
+            else:
+                odom.twist.twist.linear.x = self.current_speed
             self.odom_pub.publish(odom)
         
         return
+
+    def update_pf_twist(self, pose, stamp):
+        '''PF 추정 자세를 twist_window [s] 구간으로 차분해 차체 기준 속도를 구한다.
+        한 scan 간격(약 25 ms)으로 차분하면 자세 잡음(~1 cm)이 0.4 m/s 속도 잡음이 되어 구간을 넓게 잡는다.'''
+        t = Utils_stamp(stamp)
+        th = float(pose[2])
+        if time.time() < self.twist_hold_until:
+            self.pose_hist.clear()
+            self.pf_twist = (0.0, 0.0, 0.0)
+            return
+        if self.pose_hist:
+            if t <= self.pose_hist[-1][0]:
+                return
+            th = self.pose_hist[-1][3] + wrap_angle(th - self.pose_hist[-1][3])
+        self.pose_hist.append((t, float(pose[0]), float(pose[1]), th))
+        while len(self.pose_hist) > 2 and t - self.pose_hist[1][0] >= self.TWIST_WINDOW:
+            self.pose_hist.popleft()
+        t0, x0, y0, th0 = self.pose_hist[0]
+        dt = t - t0
+        if dt < 0.5 * self.TWIST_WINDOW or dt > 1.0:
+            return
+        vx_w, vy_w = (float(pose[0]) - x0) / dt, (float(pose[1]) - y0) / dt
+        thm = 0.5 * (th + th0)      # 구간 가운데 헤딩으로 차체 좌표계로 돌린다
+        c, s = math.cos(thm), math.sin(thm)
+        vx, vy, wz = c * vx_w + s * vy_w, -s * vx_w + c * vy_w, (th - th0) / dt
+        if abs(vx) > 12.0 or abs(vy) > 3.0 or abs(wz) > 10.0:
+            # 차가 낼 수 없는 속도 = PF 자세가 점프한 것. 이력을 버리고 직전 속도를 유지한다
+            self.pose_hist.clear()
+            self.pose_hist.append((t, float(pose[0]), float(pose[1]), th))
+            return
+        self.pf_twist = (vx, vy, wz)
 
     def publish_pose(self, pose, stamp):
         '''
@@ -480,6 +531,10 @@ class ParticleFiler(Node):
         self.particles[:,0] = pose.position.x + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
         self.particles[:,1] = pose.position.y + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
         self.particles[:,2] = Utils.quaternion_to_angle(pose.orientation) + np.random.normal(loc=0.0,scale=0.4,size=self.MAX_PARTICLES)
+        # 자세를 새로 잡으면 이력을 버리고 1 s 동안 속도 0 (점프가 속도로 계산되어 EKF -> PF 로 되먹임되면 발산한다)
+        self.pose_hist.clear()
+        self.pf_twist = (0.0, 0.0, 0.0)
+        self.twist_hold_until = time.time() + 1.0
         self.state_lock.release()
 
     def initialize_global(self):
@@ -883,6 +938,8 @@ class ParticleFiler(Node):
         else:
             stamp = self.get_clock().now().to_msg()
 
+        if self.TWIST_FROM_POSE:
+            self.update_pf_twist(out_pose, stamp)
         self.publish_pose(out_pose, stamp)
         # publish transformation frame based on inferred pose
         self.publish_tf(out_pose, stamp)

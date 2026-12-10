@@ -34,6 +34,10 @@ particle_filter:
     # ===== 2026-11-30 추가 (PF_FIXES.md 참고) =====
     # 모션 모델 입력을 scan 시각 기준 odom 변화량으로 계산 (scan 과 odom 시각 맞춤)
     sync_scan_odom: true
+    # (2026-12-10) PF 추정 자세를 0.1 s 구간으로 차분한 속도를 /pf/pose/odom twist 에 싣는다.
+    # EKF(ekf_sim.yaml) 속도 입력을 GT(/car_state/odom_GT) 대신 이것으로 쓴다 (대회 규정: GT 사용 감점)
+    twist_from_pose: true
+    twist_window: 0.1
     # MCL 결과(scan 시각)를 최신 odom 시각까지 odom 변화량으로 예측해서 발행 (지연 보상).
     # 꺼 둠: TSPC 가 자체 지연 보상을 하므로 켜면 이중 보상 + LiDAR 정합이 어긋나 유령 장애물이 생겼다
     predict_to_latest_odom: false
