@@ -244,3 +244,11 @@ tspc_node:
     safety_steer_ramp: true
     # 막혀 정지하면 1초 동안 fan 을 조향 전 범위로
     stuck_escape_fan_time: 1.0
+    # ===== 방향 뒤집기 전 회전 반경 확인 (2026-12-09) =====
+    # 고른 통과 쪽이 막혀 반대쪽으로 뒤집을 때, 차가 그 경로를 실제로 따라갈 수 있는지 굴려 본다
+    # (자전거 모델 + Pure Pursuit + 조향 속도 한계 + 지연, 차체 상자, 기억된 장애물 점 포함).
+    # 못 따라가면 뒤집지 않고 고른 쪽을 저속 복구 경로로 지난다.
+    plan_flip_rollout_check: true
+    plan_flip_rollout_decel: 1.5      # 롤아웃에서 가정하는 감속 [m/s^2]
+    plan_flip_rollout_delay: 0.12     # 이 시간 동안은 현재 조향 유지 (지연) [s]
+    plan_flip_rollout_margin: 0.05    # 차체 상자와 장애물 점 최소 간격 [m]
