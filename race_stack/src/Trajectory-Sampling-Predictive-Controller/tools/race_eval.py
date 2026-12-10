@@ -51,7 +51,7 @@ class Spawner:
 
 
 def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live=False, start=None,
-        pose_noise=None, noise_seed=0):
+        pose_noise=None, noise_seed=0, vel_model=None):
     import collections
     nrng = np.random.default_rng(noise_seed)
     nstate = np.zeros(3)   # PF 같은 상관 잡음 (x, y, yaw), 시정수 0.1 s
@@ -87,6 +87,11 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
     result = 'timeout'
     k = 0
     obs_hist = collections.deque(maxlen=obs_delay + 1)
+    # 속도 모델 (vel_model = (지연 s, 잡음 std m/s)): 전체 스택에서 EKF 속도가 PF 자세 차분에서 오므로
+    # GT 속도보다 늦고 잡음이 있다 (12/10 실측: 지연 120 ms, 지연 보정 후 RMS 0.35 m/s)
+    vel_hist = collections.deque(maxlen=200)
+    vrng = np.random.default_rng(noise_seed + 7919)
+    vstate = np.zeros(2)
     cmd_q = collections.deque([(0.0, 0.0)] * cmd_delay)
     vmax = 0.0
     dd = []
@@ -98,6 +103,7 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
         msg.header.stamp.nanosec = int(round((t - int(t)) * 1e9)) % 1000000000
     while clock['t'] < t_max:
         obs_hist.append((clock['t'] + 1000.0, obs))
+        vel_hist.append((clock['t'], float(obs['linear_vels_x'][0]), float(obs['linear_vels_y'][0])))
         if live:
             # 실제 스택처럼 scan 은 매 스텝(100 Hz), 타임스탬프 포함
             t_o, o = obs_hist[min(1, len(obs_hist) - 1)]   # scan 이 pose 보다 10 ms 새것 (실제 스택과 같은 비동기)
@@ -124,8 +130,18 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
             th = float(obs['poses_theta'][0]) + nth
             od.pose.pose.orientation.z = math.sin(th / 2)
             od.pose.pose.orientation.w = math.cos(th / 2)
-            od.twist.twist.linear.x = float(obs['linear_vels_x'][0])
-            od.twist.twist.linear.y = float(obs['linear_vels_y'][0])
+            vx_o, vy_o = float(obs['linear_vels_x'][0]), float(obs['linear_vels_y'][0])
+            if vel_model:
+                t_v = clock['t'] - vel_model[0]
+                for tv, vxh, vyh in reversed(vel_hist):
+                    vx_o, vy_o = vxh, vyh
+                    if tv <= t_v:
+                        break
+                a_v = math.exp(-0.02 / 0.1)
+                vstate = a_v * vstate + math.sqrt(1 - a_v * a_v) * np.array([vel_model[1], 0.3 * vel_model[1]]) * vrng.standard_normal(2)
+                vx_o += float(vstate[0]); vy_o += float(vstate[1])
+            od.twist.twist.linear.x = vx_o
+            od.twist.twist.linear.y = vy_o
             # 요레이트는 IMU 처럼 지연 없이 (실제 스택: GT 대비 ~5 ms)
             od.twist.twist.angular.z = float(obs_now['ang_vels_z'][0])
             node.pose_update(od)
@@ -204,6 +220,7 @@ def main():
     ap.add_argument('--live', action='store_true', help='scan 100 Hz + 타임스탬프 (실제 스택과 같은 비동기 조건)')
     ap.add_argument('--pose-noise', default='', help='pos_std_m,yaw_std_deg: pose 에 시정수 0.1 s 상관 잡음 (PF 모사)')
     ap.add_argument('--noise-seed', type=int, default=0)
+    ap.add_argument('--vel-model', default='', help='lag_s,std_mps: 속도에 지연 + 시정수 0.1 s 상관 잡음 (PF 자세 차분 속도 모사, 실측 0.12,0.35)')
     ap.add_argument('--start', default='', help='x,y,yaw 출발 자세 (실제 스택: 0.5,1.25,-0.7). 지정하면 결승선 통과 기준으로 랩을 센다')
     a = ap.parse_args()
     rclpy.init(args=['--ros-args', '-r', '__node:=tspc_node', '--params-file', a.params,
@@ -221,7 +238,8 @@ def main():
         sp = None if seed is None else Spawner(track, seed, rm, a.nobs)
         st0 = tuple(float(v) for v in a.start.split(',')) if a.start else None
         pn = tuple(float(v) for v in a.pose_noise.split(',')) if a.pose_noise else None
-        r = run(mod, sp, a.laps, a.tmax, a.verbose, a.obs_delay, a.cmd_delay, a.live, st0, pn, a.noise_seed)
+        vm = tuple(float(v) for v in a.vel_model.split(',')) if a.vel_model else None
+        r = run(mod, sp, a.laps, a.tmax, a.verbose, a.obs_delay, a.cmd_delay, a.live, st0, pn, a.noise_seed, vm)
         flying = r['laps'][1:]
         print(f"seed={seed} {r['result']} laps={r['laps']} best_flying="
               f"{min(flying) if flying else None} vmax={r['vmax']} fan_override={r['fan']} d_rms={r['drms']} s_jumps={r['jumps']} stop_time={r['stop']} stops(t,dur,s)={r['stops']}", flush=True)
