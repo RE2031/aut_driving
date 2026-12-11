@@ -6,11 +6,21 @@
        description="roll the PF pose forward with EKF odometry (gt keeps the raw pose)" />
   <let name="pose_topic" value="$(eval '&quot;/car_state/pose_GT&quot; if &quot;$(var pose_source)&quot; == &quot;gt&quot; else &quot;/pf/viz/inferred_pose&quot;')" />
 
+  <!-- odom_gt: EKF with the speed of /car_state/odom_GT (as distributed)
+       model:   no ground truth, speed from /drive + IMU yaw rate + PF (state_estimation/speed_estimator) -->
+  <arg name="speed_source" default="odom_gt" />
+
   <!-- 1. EKF 필터 노드(state_estimation/ekf_launch.py) -->
-  <include file="$(find-pkg-share state_estimation)/launch/ekf_launch.py"> 
+  <include file="$(find-pkg-share state_estimation)/launch/ekf_launch.py"
+           unless="$(eval '&quot;$(var speed_source)&quot; == &quot;model&quot;')">
     <!--인자 전달 -->
     <arg name="use_sim_time" value="true"/> 
   </include>
+
+  <node if="$(eval '&quot;$(var speed_source)&quot; == &quot;model&quot;')"
+      name="speed_estimator" pkg="state_estimation" exec="speed_estimator" output="screen">
+    <param from="$(find-pkg-share state_estimation)/config/speed_estimator.yaml" />
+  </node>
 
   <!-- 2. 파티클 필터 노드(particle_filter/localize_launch.py) -->
   <include file="$(find-pkg-share particle_filter)/launch/localize_launch.py"> 
