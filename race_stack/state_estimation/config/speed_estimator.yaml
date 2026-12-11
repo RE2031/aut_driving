@@ -1,0 +1,15 @@
+speed_estimator:
+  ros__parameters:
+    # dv/dt = k * (명령 - v) [1/s]. 녹화 주행의 명령과 실제 속도로 맞춘 값 (개발 노트 gt_free_speed)
+    k_accel: 4.3
+    k_brake: 14.4
+    max_accel: 9.51             # 차량 가감속 한계 [m/s^2] (TSPC veh_a_max 와 같은 값)
+    # PF 보정: correction_window [s] 동안 PF가 움직인 거리와 모델이 간 거리의 차이로 속도를 조금씩 고친다
+    correction_gain: 0.05
+    correction_window: 0.2
+    correction_max_error: 2.0   # PF가 튀어도 한 번에 이 이상은 믿지 않는다 [m/s]
+    # 차가 막혀 멈춘 경우: 명령이 있는데 PF 속도가 stuck_speed [m/s] 아래로 stuck_time [s] 넘게 이어지면
+    # 추정 속도를 PF 속도 쪽으로 크게 당긴다
+    stuck_speed: 0.4
+    stuck_time: 0.3
+    stuck_gain: 0.5
