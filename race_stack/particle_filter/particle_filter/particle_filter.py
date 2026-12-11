@@ -327,7 +327,7 @@ class ParticleFiler(Node):
                 odom.twist.twist.linear.y = self.pf_twist[1]
                 odom.twist.twist.angular.z = self.pf_twist[2]
                 tc = [0.0] * 36
-                tc[0] = tc[7] = 0.002     # vx, vy 분산 [m^2/s^2]. 0.05 는 EKF 가 220 ms 늦게 따라감
+                tc[0] = tc[7] = 0.2       # vx, vy 분산 [m^2/s^2]. EKF 가 IMU ax 도 쓰므로 잡음을 덜 넘기게 (가속도 없이 0.05 는 220 ms 지연)
                 tc[35] = 0.1
                 for i in (14, 21, 28):
                     tc[i] = 1e3
