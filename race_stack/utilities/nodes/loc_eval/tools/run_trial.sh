@@ -14,7 +14,7 @@
 #   NOISE=off|low|medium|high  noisy odom/IMU for the EKF (loc_eval noise_injector). The stack's
 #                          launch files are untouched: its EKF is stopped and a test-only EKF
 #                          with the same ekf_sim.yaml reads /noisy/odom and /noisy/imu instead.
-#   SPEED=odom_gt|model    speed source of the stack (base_system speed_source)
+#   SPEED=model|odom_gt    speed source of the stack (base_system speed_source, default model = no GT)
 #   INIT=1|0               0 = do not publish /initialpose (the PF must find itself: auto_init)
 #   EVAL=1|0               0 = no loc_eval / rtf monitor (only race stack + race manager, like a manual run)
 #   SUDDEN=0|1             1 = no race manager: sudden_obstacle.py drops one obstacle 5-7 m ahead every
@@ -23,7 +23,7 @@
 OUT=$1; SRC=$2; DUR=$3; NOBS=$4; SEED=$5
 ORDER=${ORDER:-tspc_first}; RVIZ=${RVIZ:-1}; BAG=${BAG:-0}; EVAL=${EVAL:-1}; NOISE=${NOISE:-}; INIT=${INIT:-1}
 SUDDEN=${SUDDEN:-0}; SUDDEN_ARGS=${SUDDEN_ARGS:-}
-SPEED=${SPEED:-odom_gt}; TSPC_PARAMS=${TSPC_PARAMS:-tspc_params_fast.yaml}; MAP=${MAP:-berlin}
+SPEED=${SPEED:-model}; TSPC_PARAMS=${TSPC_PARAMS:-tspc_params_fast.yaml}; MAP=${MAP:-berlin}
 TOOLS=$(cd "$(dirname "$0")" && pwd)
 REPO=$HOME/forza_ws
 mkdir -p "$OUT"; cd "$OUT"

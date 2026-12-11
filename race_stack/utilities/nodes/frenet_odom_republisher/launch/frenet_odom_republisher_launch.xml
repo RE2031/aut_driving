@@ -8,7 +8,7 @@
 
   <!-- odom_gt: EKF with the speed of /car_state/odom_GT (as distributed)
        model:   no ground truth, speed from /drive + IMU yaw rate + PF (state_estimation/speed_estimator) -->
-  <arg name="speed_source" default="odom_gt" />
+  <arg name="speed_source" default="model" />
 
   <!-- 1. EKF 필터 노드(state_estimation/ekf_launch.py) -->
   <include file="$(find-pkg-share state_estimation)/launch/ekf_launch.py"

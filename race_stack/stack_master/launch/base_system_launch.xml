@@ -4,7 +4,7 @@
   <arg name="map_name" description="Map folder and file name in stack_master/maps" />
   <arg name="sim" default="True" description="True/False if you want to run simulation" />
   <arg name="pose_source" default="pf" description="sim only: drive on pf (particle filter) or gt (ground truth) pose" />
-  <arg name="speed_source" default="odom_gt" description="sim only: odom_gt (EKF on /car_state/odom_GT speed, as distributed) or model (no ground truth)" />
+  <arg name="speed_source" default="model" description="sim only: model (no ground truth) or odom_gt (EKF on /car_state/odom_GT speed, as distributed)" />
   <arg name="loc_algorithm" default="slam" description="'slam' / 'synpf' to switch localisation algorithm" />
 
   <let name="sensors_config" value="$(find-pkg-share stack_master)/config/sensors.yaml" />
