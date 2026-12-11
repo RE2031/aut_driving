@@ -238,6 +238,14 @@ tspc_node:
     recovery_keep_side: true
     # 복구 모드 점유를 실제 차체(safety_box_x)로 + 여유 [m] (기존: pose 기준 ±recovery_footprint_half)
     recovery_body_margin: 0.05
+    # 조향 계산(지연 예측, lookahead) 속도에 직전 명령 속도를 50% 섞음 (PF 속도 잡음 대비).
+    # 64시드 x 20랩(PF 속도 모델, OD4+OD6): 충돌 3 -> 3, 걸림 14 -> 10, 랩타임 변화 없음.
+    steer_speed_cmd_weight: 0.5
+    # 복구 모드에서 현재 조향 유지 궤적을 0.4 m 앞까지 검사 (PP 가 장애물 모서리를 가로질러 붙는 것 방지).
+    # 회피 중 계획이 복구/반대쪽/완화 경로로 바뀌면 명령 감속률 상한을 6 -> 9 m/s^2 로.
+    # 64시드 x 20랩(PF 속도 모델, OD4+OD6, 위 C 포함): 충돌 3 -> 0, 걸림 10 -> 6, 랩타임 변화 없음.
+    recovery_rollout_min: 0.4
+    speed_cmd_decel_replan: 9.0
     # 이미 박스 여유 안에 붙어 멈췄을 때, 간격을 줄이지 않는 전진 궤적 허용 (1 cm 아래로는 불허)
     stuck_escape_tol: 0.003
     # 회피 중 후보 롤아웃에 조향 변화율 한계 반영

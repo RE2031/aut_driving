@@ -382,6 +382,16 @@ class MPCNode(Node):
         self.ks_bound_out = float(gp("plan_ks_bound_out"))
         self.ks_goal_yaw = float(gp("plan_ks_goal_yaw"))
         self.ks_release_gap = float(gp("plan_ks_release_gap"))
+        self.blocked_hold = float(gp("blocked_hold_time"))
+        self.blocked_until = -1.0
+        self.safety_use_cmd = bool(gp("safety_speed_use_cmd"))
+        # 복구 모드(저속 기어가기) 중 차체 상자 안전 여유 [m] (0 = safety_box_margin 그대로)
+        self.rec_box_margin = float(gp("recovery_box_margin"))
+        self.box_margin_now = self.box_margin
+        # 조향 계산(지연 예측, lookahead)에 쓰는 속도에 직전 명령 속도를 섞는 비율 (0 = 측정 속도만)
+        self.steer_cmd_w = float(gp("steer_speed_cmd_weight"))
+        # 복구 모드에서 현재 조향 유지 궤적을 검사하는 최소 거리 [m] (0 = safety_rollout_min 그대로)
+        self.rec_rollout_min = float(gp("recovery_rollout_min"))
         self.ks_stuck_time = float(gp("plan_ks_stuck_time"))
         self.ks_stop_since = None
         self.ks_active = False
@@ -459,6 +469,8 @@ class MPCNode(Node):
         self.kappa_smooth = max(int(gp("path_kappa_smooth_points")) // 2 * 2 + 1, 1)
         self.cmd_accel = float(gp("speed_cmd_accel"))
         self.cmd_decel = float(gp("speed_cmd_decel"))
+        # 회피 중 계획이 복구/반대쪽/완화 경로로 바뀌었을 때 쓰는 명령 감속률 상한 [m/s^2] (0 = speed_cmd_decel 그대로)
+        self.cmd_decel_replan = float(gp("speed_cmd_decel_replan"))
         self.avoid_dec = float(gp("avoid_approach_decel"))
         # 가시거리 속도 제한: LiDAR 로 실제 보이는 트랙 길이 안에서 감속할 수 있는 속도로 제한 (0 = 끔)
         # 헤어핀 모퉁이 / 앞 장애물 뒤처럼 가려진 곳에 숨은 장애물을 늦게 보고 고속으로 들어가는 것 방지
@@ -621,9 +633,9 @@ class MPCNode(Node):
 
         v = max(self.current_speed, 0.0)
         if self.mode == AVOID:
-            ld = self.avoid_lookahead + self.avoid_lookahead_gain * v
+            ld = self.avoid_lookahead + self.avoid_lookahead_gain * self.steer_speed()
         else:
-            ld = self.lookahead + self.lookahead_gain * v
+            ld = self.lookahead + self.lookahead_gain * self.steer_speed()
         ld = float(np.clip(ld, self.lookahead_min, self.lookahead_max))
         # 저속 회피용 PP 는 충분히 감속한 뒤에만 쓴다 (고속 PP 는 코너 안쪽을 가로질러 벽에 닿는다)
         use_pp = (self.recovering or (self.mode == AVOID and self.avoid_tracker == "pp")) \
@@ -715,7 +727,12 @@ class MPCNode(Node):
         # (현재 속도 기준으로 감속을 제한하면 명령이 실제 속도 아래로 내려가지 못해 브레이크가 거의 안 걸린다)
         v_target = min(v_target, max(self.prev_speed_cmd, self.current_speed) + self.cmd_accel * dt_cmd)
         if self.mode != STOP:
-            v_target = max(v_target, self.prev_speed_cmd - self.cmd_decel * dt_cmd)
+            dec_c = self.cmd_decel
+            if (self.cmd_decel_replan > 0.0 and self.mode == AVOID
+                    and (self.recovering or self.plan_flipped or self.plan_relaxed)):
+                # 장애물 근처에서 계획이 빠듯한 경로로 바뀌면 그 경로 속도까지 더 빨리 줄인다
+                dec_c = max(dec_c, self.cmd_decel_replan)
+            v_target = max(v_target, self.prev_speed_cmd - dec_c * dt_cmd)
         speed_cmd = v_target
         if self.mode == STOP:
             steer_cmd = self.path_steer
@@ -732,6 +749,13 @@ class MPCNode(Node):
                 self.escape_fan_until = time.monotonic() + self.escape_fan_time
         else:
             self.all_candidates_blocked = False
+        now_b = time.monotonic()
+        if not path_clear and self.blocked_hold > 0.0:
+            self.blocked_until = now_b + self.blocked_hold
+        elif self.mode != STOP and now_b < self.blocked_until:
+            # 막힘이 방금 풀렸어도 blocked_hold_time 동안은 출발하지 않는다 (조향은 맞춘다).
+            # 속도 잡음으로 막힘 판정이 켜졌다 꺼졌다 하면 1 m/s 명령이 번갈아 나가 장애물로 조금씩 밀고 들어간다
+            speed_cmd = 0.0
 
         if self.ks_active and self.current_speed < 0.3 and abs(self.prev_steer - steer_cmd) > 0.08:
             # 예비 경로: 정지 상태에서는 조향을 먼저 맞춘 뒤 출발
@@ -1972,14 +1996,30 @@ class MPCNode(Node):
         ly = -sn * dx + c * dy
         gx = np.maximum(np.maximum(x0 - lx, lx - x1), 0.0)
         gy = np.maximum(np.abs(ly) - hw, 0.0)
-        return float(np.min(np.hypot(gx, gy))) < min(self.box_margin, self.box_floor)
+        return float(np.min(np.hypot(gx, gy))) < min(self.box_margin_now, self.box_floor)
+
+    def safety_speed(self):
+        """안전 점검에 쓰는 속도. safety_speed_use_cmd 면 저속(1.5 m/s 아래)에서 측정 속도와 직전 명령 중 큰 값.
+        측정 속도에 잡음(PF 자세 차분 속도, 대회 오도메터 노이즈)이 있을 때 정지 거리를 작게 잡지 않게 한다."""
+        v = max(self.current_speed, 0.0)
+        if self.safety_use_cmd and v < 1.5:
+            v = max(v, self.prev_speed_cmd)
+        return v
+
+    def steer_speed(self):
+        """조향 계산에 쓰는 속도. steer_speed_cmd_weight 만큼 직전 명령 속도를 섞어 측정 속도 잡음을 줄인다."""
+        v = max(self.current_speed, 0.0)
+        if self.steer_cmd_w > 0.0:
+            v = (1.0 - self.steer_cmd_w) * v + self.steer_cmd_w * max(self.prev_speed_cmd, 0.0)
+        return v
 
     def path_collides(self, path):
         """활성 경로의 앞쪽 (v*safety_check_time + 0.5 m) 이 LiDAR 점과 collision_radius 이내로 지나가는지."""
         pts = self.lidar_local
         if pts.shape[0] == 0:
             return False
-        dist = max(self.current_speed, 0.0) * self.safety_check_t + 0.5
+        v_s = self.safety_speed()
+        dist = v_s * self.safety_check_t + 0.5
         m = path['cum'] <= dist
         m[0] = False
         if not np.any(m):
@@ -2003,7 +2043,7 @@ class MPCNode(Node):
             # (회피 중에만. 레이스라인 추종 중 S자에서 잠깐 한계 조향이 걸릴 때 벽 쪽 궤적으로 오판하지 않게)
             if self.mode == AVOID and abs(self.path_steer) >= 0.95 * self.settings.max_steer:
                 xs, ys, ys_yaw, _ = self.simulate_candidate(float(np.clip(self.path_steer, self.settings.min_steer,
-                                                                          self.settings.max_steer)), self.current_speed)
+                                                                          self.settings.max_steer)), v_s)
                 cum = np.r_[0.0, np.cumsum(np.hypot(np.diff(xs), np.diff(ys)))]
                 k = cum <= dist
                 if self.box_collides(xs[k], ys[k], ys_yaw[k], pts):
@@ -2011,10 +2051,13 @@ class MPCNode(Node):
             if self.mode == AVOID and self.rollout_min > 0.0:
                 # 차는 계획 경로가 아니라 지금 조향대로 움직인다: 현재 조향을 유지한 짧은 궤적도 검사.
                 # 저속으로 기어가며 조향이 계획만큼 안 꺾여 장애물 모서리에 닿는 경우를 막는다.
-                d_r = float(np.clip(self.current_speed * self.rollout_time, self.rollout_min, self.rollout_max))
+                d_r = float(np.clip(v_s * self.rollout_time, self.rollout_min, self.rollout_max))
+                if self.recovering and self.rec_rollout_min > 0.0:
+                    # 저속 복구 중 PP 가 장애물 모서리를 가로질러 붙는 것을 미리 막는다
+                    d_r = max(d_r, self.rec_rollout_min)
                 xs, ys, ys_yaw, _ = self.simulate_candidate(float(np.clip(self.prev_steer, self.settings.min_steer,
                                                                           self.settings.max_steer)),
-                                                            max(self.current_speed, 0.5))
+                                                            max(v_s, 0.5))
                 cum = np.r_[0.0, np.cumsum(np.hypot(np.diff(xs), np.diff(ys)))]
                 k = cum <= d_r
                 if self.box_collides(xs[k], ys[k], ys_yaw[k], pts):
@@ -2030,7 +2073,7 @@ class MPCNode(Node):
         Pure Pursuit 과 달리 lookahead 로 코너 안쪽을 가로지르지 않아 고속에서 레이스라인을 정확히 따른다.
         steer_lookahead_time 만큼 앞의 자세를 예측해 조향 지연을 보상한다.
         """
-        v = max(self.current_speed, 0.0)
+        v = self.steer_speed()
         L = self.settings.wheelbase
         t = self.steer_lookahead_t + self.pose_latency_t
         if self.yaw_rate_measured and self.current_yaw_rate is not None:
@@ -2059,7 +2102,7 @@ class MPCNode(Node):
         """경로 위 lookahead 거리 앞의 점을 향하는 Pure Pursuit 조향각 (기준점: 뒤축)."""
         if self.pp_predict:
             # Stanley 와 같은 지연 보상: (steer_lookahead_time + pose_latency_time) 뒤 자세를 요레이트로 예측
-            v = max(self.current_speed, 0.0)
+            v = self.steer_speed()
             t = self.pp_pred_t if self.pp_pred_t > 0.0 else self.steer_lookahead_t + self.pose_latency_t
             if self.yaw_rate_measured and self.current_yaw_rate is not None:
                 r = self.current_yaw_rate
@@ -2075,7 +2118,7 @@ class MPCNode(Node):
         else:
             cy, sy = math.cos(self.current_yaw), math.sin(self.current_yaw)
             # 조향 지연 보상: steer_lookahead_time 뒤의 위치(현재 헤딩 기준 직진 가정)에서 계산
-            adv = max(self.current_speed, 0.0) * self.steer_lookahead_t
+            adv = self.steer_speed() * self.steer_lookahead_t
             rx = self.current_x + (adv - self.rear_axle_offset) * cy
             ry = self.current_y + (adv - self.rear_axle_offset) * sy
             ref_yaw = self.current_yaw
@@ -2193,10 +2236,13 @@ class MPCNode(Node):
         """
         self.fan_checks += 1
         self.box_floor = math.inf
+        self.box_margin_now = self.box_margin
+        if self.recovering and self.rec_box_margin > 0.0:
+            self.box_margin_now = max(self.box_margin, self.rec_box_margin)
         if (self.escape_tol > 0.0 and self.mode == AVOID and self.safety_box is not None
                 and abs(self.current_speed) < 0.3):
             g0 = self.current_box_gap()
-            if g0 < self.box_margin:
+            if g0 < self.box_margin_now:
                 # 매 주기 tol 씩 깎여 조금씩 파고드는 것을 막기 위해 1 cm 아래로는 내려가지 않는다
                 self.box_floor = max(g0 - self.escape_tol, min(g0, 0.01))
         if self.safety_mode == "path" and not self.path_collides(path):
@@ -2388,6 +2434,11 @@ class MPCNode(Node):
         dp("plan_ks_ff_time", 0.1)       # 추종: 조향 피드포워드를 이 시간만큼 앞에서 읽음 [s]
         dp("plan_ks_on_tight", False)    # 계획 여유가 avoid_clearance 보다 작을 때도 켬
         dp("plan_ks_stuck_time", 0.0)    # > 0 이면 이 시간 [s] 넘게 멈춰 있을 때만 예비 경로를 켬 (0 = 좁은 구간 신호로 켬)
+        dp("blocked_hold_time", 0.0)     # 모든 후보가 막혀 멈춘 뒤 이 시간 [s] 동안은 막힘이 풀려도 출발하지 않음 (0 = 끔)
+        dp("recovery_box_margin", 0.0)
+        dp("steer_speed_cmd_weight", 0.0)
+        dp("recovery_rollout_min", 0.0)
+        dp("safety_speed_use_cmd", False)  # 저속 안전 점검에 측정 속도와 직전 명령 중 큰 값 사용 (속도 잡음 대비)
         dp("plan_ks_release_gap", 0.15)  # 예비 경로를 끝낼 때 차체 간격이 이보다 작으면 목표를 늘림 [m] (0 = 안 봄)
         dp("plan_ks_goal_yaw", 0.35)     # 예비 경로 목표에서 차 방향과 레이스라인 방향 차 상한 [rad] (0 = 안 봄)
         dp("plan_ks_bound_out", 0.0)     # 트랙 경계를 이만큼 바깥으로 [m] (< 0 = 경계 안 씀, LiDAR 벽만)
@@ -2427,6 +2478,7 @@ class MPCNode(Node):
         dp("path_kappa_smooth_points", 5)
         dp("speed_cmd_accel", 100.0)
         dp("speed_cmd_decel", 1000.0)
+        dp("speed_cmd_decel_replan", 0.0)
         dp("avoid_approach_decel", 1000.0)
         dp("sight_speed_decel", 0.0)
         dp("sight_min_speed", 2.0)
