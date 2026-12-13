@@ -87,9 +87,11 @@ ekf_filter_node:
 # do not provide some of the state variables estimated by the filter. For example, a TwistWithCovarianceStamped message
 # has no pose information, so the first six values would be meaningless in that case. Each vector defaults to all false
 # if unspecified, effectively making this parameter required for each sensor.
+        # (2026-12-13) vy 는 넣지 않는다: PF 자세 차분의 vy 는 실제 ~0 인데 rms 0.2, 최대 1 m/s 로 튀고,
+        # EKF -> PF 모션 모델로 되먹임되어 헤어핀 출구 회전 중 PF 가 1 m 넘게 틀어졌다 (b20 seed 5)
         odom0_config: [false, false, false,
                       false, false, false,
-                      true, true, false,
+                      true, false, false,
                       false, false, false,
                       false, false, false]
 
@@ -162,7 +164,8 @@ ekf_filter_node:
         # twist0_rejection_threshold: 2.0
         # twist0_nodelay: false
         # imu의 vaz(yaw rate)가 너무 많이 튀어서 false처리함(3,4)
-        imu0: /vesc/sensors/imu/raw
+        # imu_guard 가 가속도 스파이크를 잘라 낸 토픽 (b23 seed 5: 시뮬 IMU 가속도가 한 번 수백 m/s^2 로 튀어 vx 가 4.6 -> 9.2)
+        imu0: /vesc/sensors/imu/guarded
         # (2026-12-10) 가속도 ax 추가: PF 자세 차분 속도만으로는 EKF 속도가 GT 보다 120 ms 늦었다
         imu0_config: [false, false, false,
                       false,  false,  true,

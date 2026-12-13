@@ -25,6 +25,13 @@ from launch.actions import DeclareLaunchArgument
 
 def generate_launch_description():
     return LaunchDescription([
+        # IMU 가속도를 물리 한계로 잘라 EKF 에 넘긴다 (state_estimation/imu_guard.py 설명 참고)
+        launch_ros.actions.Node(
+            package='state_estimation',
+            executable='imu_guard',
+            name='imu_guard',
+            output='screen',
+           ),
         launch_ros.actions.Node(
             package='robot_localization',
             executable='ekf_node',
