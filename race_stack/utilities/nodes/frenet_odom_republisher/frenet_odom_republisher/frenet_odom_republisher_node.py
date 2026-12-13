@@ -15,6 +15,7 @@ from tf_transformations import euler_from_quaternion, quaternion_from_euler
 
 
 class FrenetOdomRepublisher(Node):
+    # __init__ 함수는 yoo 담당
     def __init__(self):
         super().__init__('frenet_odom_republisher')
 
@@ -87,14 +88,17 @@ class FrenetOdomRepublisher(Node):
     def pose_callback(self, msg: PoseStamped):
         self.latest_pose = msg
 
+    # _stamp 함수는 yoo 담당
     @staticmethod
     def _stamp(stamp) -> float:
         return stamp.sec + stamp.nanosec * 1e-9
 
+    # _yaw 함수는 yoo 담당
     @staticmethod
     def _yaw(q) -> float:
         return euler_from_quaternion([q.x, q.y, q.z, q.w])[2]
 
+    # _odom_at 함수는 yoo 담당
     def _odom_at(self, t: float):
         """EKF pose (x, y, yaw) at time t, interpolated from the history. None if not covered."""
         h = self.odom_hist
@@ -109,6 +113,7 @@ class FrenetOdomRepublisher(Node):
         dyaw = math.atan2(math.sin(b[3] - a[3]), math.cos(b[3] - a[3]))
         return (a[1] + u * (b[1] - a[1]), a[2] + u * (b[2] - a[2]), a[3] + u * dyaw)
 
+    # _propagated_pose 함수는 yoo 담당
     def _propagated_pose(self, pose_msg: PoseStamped, now):
         """PF pose moved by the EKF motion between its stamp and `now` (x, y, yaw)."""
         p = pose_msg.pose.position
@@ -132,6 +137,7 @@ class FrenetOdomRepublisher(Node):
         return (p.x + cp * fx - sp * fy, p.y + sp * fx + cp * fy,
                 math.atan2(math.sin(yaw), math.cos(yaw)), True)
 
+    # odom_callback 함수는 yoo 담당
     def odom_callback(self, odom_msg: Odometry):
         o = odom_msg.pose.pose
         now = (self._stamp(odom_msg.header.stamp), o.position.x, o.position.y,

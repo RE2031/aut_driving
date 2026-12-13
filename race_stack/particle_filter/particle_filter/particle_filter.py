@@ -62,6 +62,7 @@ class ParticleFiler(Node):
     This class implements Monte Carlo Localization based on odometry and a laser scanner.
     '''
 
+    # __init__ 함수는 yoo 담당
     def __init__(self):
         super().__init__('particle_filter')
 
@@ -291,6 +292,7 @@ class ParticleFiler(Node):
         self.permissible_region[array_255==0] = 1
         self.map_initialized = True
 
+    # publish_tf 함수는 yoo 담당
     def publish_tf(self, pose, stamp=None):
         ''' Publish a tf for the car. This tells ROS where the car is with respect to the map. '''
         if stamp == None:
@@ -327,6 +329,7 @@ class ParticleFiler(Node):
         
         return
 
+    # visualize 함수는 yoo 담당
     def visualize(self):
         '''
         Publish various visualization messages.
@@ -388,6 +391,7 @@ class ParticleFiler(Node):
         ls.ranges = ranges.tolist()
         self.pub_fake_scan.publish(ls)
 
+    # lidarCB 함수는 yoo 담당
     def lidarCB(self, msg):
         '''
         Stores the scan and, with update_on_scan, runs one MCL step for it.
@@ -435,6 +439,7 @@ class ParticleFiler(Node):
             self.last_scan_t = t
             self.update()
 
+    # twist_motion 함수는 yoo 담당
     def twist_motion(self, t0, t1):
         '''
         Motion between two scan times from the odometry VELOCITY (vx, vy, yaw rate),
@@ -455,6 +460,7 @@ class ParticleFiler(Node):
         c, s_ = np.cos(0.5 * dth), np.sin(0.5 * dth)     # midpoint heading
         return np.array([(c * vx - s_ * vy) * dt, (s_ * vx + c * vy) * dt, dth])
 
+    # local_motion 함수는 yoo 담당
     @staticmethod
     def local_motion(a, b):
         '''Motion from pose a to pose b, in the frame of a: [dx, dy, dtheta].'''
@@ -463,6 +469,7 @@ class ParticleFiler(Node):
         dth = np.arctan2(np.sin(b[2] - a[2]), np.cos(b[2] - a[2]))
         return np.array([c * dx + s * dy, -s * dx + c * dy, dth])
 
+    # odom_pose_at 함수는 yoo 담당
     def odom_pose_at(self, t):
         '''Odometry pose at time t, interpolated; extrapolated up to 50 ms past the last one.'''
         h = self.odom_hist
@@ -482,6 +489,7 @@ class ParticleFiler(Node):
         dth = np.arctan2(np.sin(b[3] - a[3]), np.cos(b[3] - a[3]))
         return np.array([a[1] + u * (b[1] - a[1]), a[2] + u * (b[2] - a[2]), a[3] + u * dth])
 
+    # odomCB 함수는 yoo 담당
     def odomCB(self, msg):
         '''
         Store deltas between consecutive odometry messages in the coordinate space of the car.
@@ -543,6 +551,7 @@ class ParticleFiler(Node):
         elif isinstance(msg, PoseWithCovarianceStamped):
             self.initialize_particles_pose(msg.pose.pose)
 
+    # initialize_particles_pose 함수는 yoo 담당
     def initialize_particles_pose(self, pose):
         '''
         Initialize particles in the general region of the provided pose.
@@ -559,6 +568,7 @@ class ParticleFiler(Node):
         self.particles[:,2] = Utils.quaternion_to_angle(pose.orientation) + np.random.normal(loc=0.0,scale=0.4,size=self.MAX_PARTICLES)
         self.state_lock.release()
 
+    # score_poses 함수는 yoo 담당
     def score_poses(self, poses, obs, batch=20000):
         '''Sensor-model likelihood of the current scan from each (laser) pose, in batches.'''
         n_rays = self.downsampled_angles.shape[0]
@@ -572,6 +582,7 @@ class ParticleFiler(Node):
             out[a:a + batch] = w
         return out
 
+    # global_scan_init 함수는 yoo 담당
     def global_scan_init(self, scan_t=0.0):
         '''
         Global localisation from one scan: score candidate poses over the whole free space
@@ -728,6 +739,7 @@ class ParticleFiler(Node):
         if self.RANGELIB_VAR > 0:
             self.range_method.set_sensor_model(self.sensor_model_table)
 
+    # motion_model 함수는 yoo 담당
     def motion_model(self, proposal_dist, action):
         '''
         The motion model applies the odometry to the particle distribution. Since there the odometry
@@ -939,6 +951,7 @@ class ParticleFiler(Node):
         # save the particles
         self.particles = proposal_distribution
     
+    # expected_pose 함수는 yoo 담당
     def expected_pose(self):
         '''Weighted mean pose. Heading uses the circular mean: an arithmetic mean of
         particles at +179 and -179 deg would point the car backwards (0 deg).'''
@@ -949,6 +962,7 @@ class ParticleFiler(Node):
                         np.dot(np.cos(self.particles[:, 2]), w))
         return np.array([x, y, th])
 
+    # update 함수는 yoo 담당
     def update(self):
         '''
         Apply the MCL function to update particle filter state. 
@@ -994,6 +1008,7 @@ class ParticleFiler(Node):
                 self.visualize()
                 self.note_timing(t1, t2, time.time(), age)
 
+    # note_timing 함수는 yoo 담당
     def note_timing(self, t1, t2, t3, age_ms):
         '''Diagnostics: updates/s, MCL and total time per update, age of the input at start.'''
         if self.TIMING_PERIOD <= 0.0:

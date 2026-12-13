@@ -38,6 +38,7 @@ class Spawner:
         self.rng = random.Random(seed)
         self.recipes = [(r, *parse_recipe(r)) for r in p['recipes']]
 
+    # place 함수는 yoo 담당
     def place(self):
         p = self.p
         if getattr(self, 'fixed', None) is not None:      # --cand-window / --cands: fixed cubes, every lap
@@ -54,6 +55,7 @@ class Spawner:
         return recipe, chosen
 
 
+# run 함수는 yoo 담당
 def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live=False):
     import collections
     sim_params = {k: float(v) for k, v in yaml.safe_load(open(h.SIM_PARAMS)).items()}
@@ -170,6 +172,7 @@ def run(mod, spawner, laps, t_max, verbose=False, obs_delay=0, cmd_delay=0, live
             'recipes': recipes}
 
 
+# main 함수는 yoo 담당
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('node_py')

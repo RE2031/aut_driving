@@ -26,6 +26,7 @@ except ImportError:                                   # numba 가 없으면 nump
     _HAVE_NUMBA = False
 
 
+# _hit_kernel 함수는 yoo 담당
 def _hit_kernel(kk, dfrom, dto, kr_, st, ds, so, do, L2, W2, clr, edm, cu, cw, dl, dr,
                 gx, gy, nx, ny, use_wall, grid, ox, oy, res):
     """oriented_edges.hit 의 전이별 루프 판 (numba). 식과 계산 순서는 numpy 판과 같다."""
@@ -80,6 +81,7 @@ def _hit_kernel(kk, dfrom, dto, kr_, st, ds, so, do, L2, W2, clr, edm, cu, cw, d
     return bad
 
 
+# _hdp_kernel 함수는 yoo 담당
 def _hdp_kernel(C, E, nb, inb, JPc, ms, dd, kr_, dg, kmax, node_cost, sl_cost, N):
     """heading_dp 의 station 루프 판 (numba). argmin 은 numpy 처럼 첫 최솟값, 모두 inf 면 0."""
     D = C.shape[0]
@@ -109,6 +111,7 @@ def _hdp_kernel(C, E, nb, inb, JPc, ms, dd, kr_, dg, kmax, node_cost, sl_cost, N
     return C, backs
 
 
+# _c 함수는 yoo 담당
 def _c(a, dt=np.float64):
     return np.ascontiguousarray(a, dtype=dt)
 
@@ -199,6 +202,7 @@ class MPCNode(Node):
     # DP 가 고려하는 레이스라인 좌우 최대 오프셋 [m]
     DP_DMAX = 1.6
 
+    # __init__ 함수는 yoo 담당
     def __init__(self):
         super().__init__('mpc_node')
 
@@ -365,6 +369,7 @@ class MPCNode(Node):
     # -----------------------------------------------------------
     # Parameters cache / raceline geometry
     # -----------------------------------------------------------
+    # load_avoidance_parameters 함수는 yoo 담당
     def load_avoidance_parameters(self):
         gp = lambda name: self.get_parameter(name).value
         self.veh_half = 0.5 * self.settings.veh_width
@@ -532,6 +537,7 @@ class MPCNode(Node):
         self.window_points = int(min(n - self.window_back,
                                      math.ceil(window_len / self.ds_mean) + 2))
 
+    # limit_speed_profile 함수는 yoo 담당
     def limit_speed_profile(self, v, kappa):
         """
         레이스라인 속도를 차량 한계로 다시 제한한다 (폐곡선 가정).
@@ -565,6 +571,7 @@ class MPCNode(Node):
                 v[a] = min(v[a], math.sqrt(v[b] ** 2 + 2.0 * dec * ds[a]))
         return np.clip(v, self.settings.min_speed, self.settings.max_speed)
 
+    # compute_sight_distance 함수는 yoo 담당
     def compute_sight_distance(self):
         """
         For every raceline point: how far ahead along the raceline the LiDAR can see, from the
@@ -603,6 +610,7 @@ class MPCNode(Node):
             f"(speed limit a={self.sight_decel} m/s^2, reaction {self.sight_react_t} s)")
         return out
 
+    # understeer_coeff 함수는 yoo 담당
     def understeer_coeff(self, a):
         """
         Steady-state understeer gradient K [rad/(m/s^2)] of the single-track model with load
@@ -617,6 +625,7 @@ class MPCNode(Node):
         fzr = max(g * self.veh_lf + a * self.veh_h, 1e-3)
         return (self.veh_lr / (self.veh_csf * fzf) - self.veh_lf / (self.veh_csr * fzr)) / self.veh_mu
 
+    # stable_decel 함수는 yoo 담당
     def stable_decel(self, v):
         """
         Largest braking decel [m/s^2, >= 0] at speed v that keeps the steady yaw gain
@@ -641,6 +650,7 @@ class MPCNode(Node):
                 lo = mid
         return -hi
 
+    # brake_limit 함수는 yoo 담당
     def brake_limit(self, v):
         """stable_decel(v) from a table precomputed at start."""
         if self.brake_ratio_max <= 0.0:
@@ -650,6 +660,7 @@ class MPCNode(Node):
     # -----------------------------------------------------------
     # Callbacks
     # -----------------------------------------------------------
+    # lidar_callback 함수는 yoo 담당
     def lidar_callback(self, scan_msg):
         """
         Store the latest LaserScan.
@@ -668,6 +679,7 @@ class MPCNode(Node):
         self.scan_buf.append(scan_msg)
         self.scan_generation += 1
 
+    # odometry_update 함수는 yoo 담당
     def odometry_update(self, msg):
         """(호환용) 속도 갱신. pose_update 에서도 같은 메시지로 갱신한다."""
         if not self.use_real:
@@ -687,6 +699,7 @@ class MPCNode(Node):
                 self.current_speed = 0.7 * self.current_speed + 0.3 * v
         self.last_pose_for_speed = (now, x, y)
 
+    # pose_update 함수는 yoo 담당
     def pose_update(self, pose_msg):
         """
         Pose 메시지마다:
@@ -862,6 +875,7 @@ class MPCNode(Node):
         'rate_limited', 'dt', 'ff', 'us', 'head_term', 'lat_term', 'e', 'head_err', 'k_ff',
         'psi_path', 'j', 'r_pred', 'yaw', 'yaw_rate_meas', 'compute_ms', 'pose_age_ms')
 
+    # publish_steer_debug 함수는 yoo 담당
     def publish_steer_debug(self, v, use_pp, steer_mpc, steer_lpf, steer_cmd, limited, dt):
         """
         One row per control cycle on /tspc/debug_steer, fields in STEER_DEBUG_FIELDS order:
@@ -1009,10 +1023,12 @@ class MPCNode(Node):
             return np.zeros(P.shape[0], dtype=bool)
         return self.map_wall_distance(P) < self.map_wall_margin
 
+    # update_lidar_points 함수는 yoo 담당
     def update_lidar_points(self):
         """최신 스캔을 ego 좌표계 (x 전방, y 좌측) 점들로 변환한다."""
         self.lidar_local = self.scan_to_local(self.last_scan)
 
+    # scan_to_local 함수는 yoo 담당
     def scan_to_local(self, scan):
         """LaserScan -> ego-frame points (x forward, y left), range/FOV filtered and strided."""
         if scan is None:
@@ -1035,10 +1051,12 @@ class MPCNode(Node):
         a = angles[sel]
         return np.stack([r * np.cos(a) + self.lidar_x_offset, r * np.sin(a)], axis=1)
 
+    # stamp_of 함수는 yoo 담당
     @staticmethod
     def stamp_of(msg):
         return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
 
+    # scan_for_memory 함수는 yoo 담당
     def scan_for_memory(self):
         """
         The scan to put into the obstacle memory: the newest one whose stamp the pose
@@ -1105,6 +1123,7 @@ class MPCNode(Node):
         in_track &= ~self.near_map_wall(P)
         return s_p, lat, in_track
 
+    # update_obstacle_memory 함수는 yoo 담당
     def update_obstacle_memory(self, win):
         """
         트랙 안쪽 LiDAR 점(벽 제외)을 트랙 전역 (s, d) 격자 메모리에 누적한다.
@@ -1148,6 +1167,7 @@ class MPCNode(Node):
         for key in dead:
             del self.mem[key]
 
+    # log_new_cell 함수는 yoo 담당
     def log_new_cell(self, t_scan, pose, pt_local, sg, d):
         """Diagnostics (debug_obstacle_log): one CSV row per new memory cell."""
         px, py, pyaw = pose
@@ -1161,6 +1181,7 @@ class MPCNode(Node):
                            f"{self.mode}\n")
         self.obs_log.flush()
 
+    # mem_cells_xy 함수는 yoo 담당
     def mem_cells_xy(self, sg, d):
         """Track-global (s, d) of memory cells -> map (x, y), same mapping as show_obstacles."""
         idx = np.clip(np.searchsorted(self.s, sg, side='right') - 1, 0, len(self.s) - 1)
@@ -1168,6 +1189,7 @@ class MPCNode(Node):
         return (self.waypoints[idx, 1:3] + along[:, None] * self.tan[idx]
                 + d[:, None] * self.nrm[idx])
 
+    # clear_free_cells 함수는 yoo 담당
     def clear_free_cells(self, scan, pose, seen):
         """
         Ray clearing: remove a memory cell when this scan looks straight THROUGH it.
@@ -1224,6 +1246,7 @@ class MPCNode(Node):
         s = self.ahead_of(arr[:, 0], win['s_ego_g'])
         return {'s': s, 'd': arr[:, 1]}
 
+    # blocking_points 함수는 yoo 담당
     def blocking_points(self, obs, d_ref):
         """장애물 점마다, 그 점이 속한 장애물이 기준선(d_ref, 레이스라인이면 0)을 따라가는 차를 막을 수 있는지.
 
@@ -1258,6 +1281,7 @@ class MPCNode(Node):
     # -----------------------------------------------------------
     # DP lateral planner
     # -----------------------------------------------------------
+    # plan_offsets 함수는 yoo 담당
     def plan_offsets(self, win, obs):
         """
         레이스라인 위 각 waypoint 의 횡오프셋을 돌려준다. 모드(FOLLOW/AVOID/STOP)도 갱신.
@@ -1336,6 +1360,7 @@ class MPCNode(Node):
         node_cost = self.w_off * dg[None, :] ** 2 + self.w_clear * np.maximum(edge_soft - room, 0.0) ** 2
 
         # --- 장애물 (station 별 횡방향 여유) ---
+        # make_clear_map 함수는 yoo 담당
         def make_clear_map(s_half, depth, use_cut=False):
             """station 별, 횡오프셋 별 '차체 가장자리 ~ 가장 가까운 장애물 점' 거리.
             use_cut: 커브 안쪽에 있는 장애물 점은 추종기가 파고드는 만큼(cut) 더 가깝게 본다."""
@@ -1389,6 +1414,7 @@ class MPCNode(Node):
                     d0 = float(np.clip(dp0, dg[0], dg[-1]))
                     slope0 = float(np.interp(0.0, pr, np.gradient(pd, pr)))
 
+        # oriented_edges 함수는 yoo 담당
         def oriented_edges(clr, edm, max_slope):
             """recovery_oriented_check: 전이(i -> j, station k)마다 차체를 그 기울기 방향으로 돌린 실제 크기
             직사각형(길이 veh_length, 폭 veh_width)으로 보고 장애물 점(깊이 포함)·트랙 경계·맵 벽과 겹치는지.
@@ -1433,6 +1459,7 @@ class MPCNode(Node):
                 E1 = hit(np.ones(D, dtype=int), np.full(D, d0), dg)
                 return E1, E
 
+            # hit 함수는 yoo 담당
             def hit(kk, dfrom, dto):
                 """전이 (station kk, dfrom -> dto) 들의 차체 겹침. 모두 같은 길이 (T,) 배열로 한꺼번에 계산."""
                 kr = kr_[kk]
@@ -1476,6 +1503,7 @@ class MPCNode(Node):
             E1 = hit(np.ones(D, dtype=int), np.full(D, d0), dg)
             return E1, E
 
+        # heading_dp 함수는 yoo 담당
         def heading_dp(edm, max_slope, E1, E):
             """recovery 용 DP. 상태 = (횡위치 j, 들어온 기울기 칸 m). 차 곡률 ~ kappa_ref/(1-kappa_ref d) + d''
             를 조향 한계 tan(max_steer)/wheelbase (+ 격자 반 칸 허용) 안으로 묶는다. 전이 금지는 E (방향 반영 차체 검사)."""
@@ -1488,6 +1516,7 @@ class MPCNode(Node):
             if reach_blk[0] is not None:
                 nb = nb | reach_blk[0]
             jidx = np.arange(D)
+            # kcar 함수는 yoo 담당
             def kcar(k, j_arr, dslope):
                 return kr_[k] / np.maximum(1.0 - kr_[k] * dg[j_arr], 0.2) + dslope / ds
             # station 1: d0 -> dg[j]
@@ -1527,6 +1556,7 @@ class MPCNode(Node):
                 path[k - 1] = j
             return dg[path], nb
 
+        # solve 함수는 yoo 담당
         def solve(min_clear, edge_min, max_slope, cm=None):
             """hard 제약(최소 여유, 최대 횡기울기)을 주고 DP 를 푼다. 해가 없으면 None."""
             cm = clear_map if cm is None else cm
@@ -1594,6 +1624,7 @@ class MPCNode(Node):
             sol = solve(self.min_clear * self.relax_factor + hard_extra, self.edge_min * self.relax_factor + hard_extra,
                         self.max_slope * self.relax_slope)
             self.plan_relaxed = sol is not None
+        # recover_solve 함수는 yoo 담당
         def recover_solve():
             """저속 복구 해. recovery_oriented_check 면 방향 반영 차체 검사 + 조향 한계 DP(heading_dp),
             아니면 짧은 점유(recovery_footprint_half) 근사로 기존 DP."""
@@ -1685,6 +1716,7 @@ class MPCNode(Node):
             self.set_mode(AVOID, f"{reason}: max |d|={np.max(np.abs(d_plan)):.2f} m")
         return self.offsets_from_plan(win, st, d_plan), True
 
+    # tight_speed_limit 함수는 yoo 담당
     def tight_speed_limit(self):
         """
         좁은 통로 속도 상한 [m/s] (없으면 inf).
@@ -1703,6 +1735,7 @@ class MPCNode(Node):
             return self.tight_speed
         return math.inf
 
+    # reach_block 함수는 yoo 담당
     def reach_block(self, win, st, dg, d_ego, slope0):
         """
         DP 격자 중 차가 지금 상태에서 따라갈 수 없는 칸 (N x D, True = 금지).
@@ -1883,6 +1916,7 @@ class MPCNode(Node):
         d2 = (lx[:, None] - pts[None, :, 0]) ** 2 + (ly[:, None] - pts[None, :, 1]) ** 2
         return float(np.sqrt(np.min(d2))) < self.collision_radius
 
+    # stanley_steer 함수는 yoo 담당
     def stanley_steer(self, path):
         """
         곡률 피드포워드 + Stanley 피드백 (앞축 기준).
@@ -1936,6 +1970,7 @@ class MPCNode(Node):
                         r_pred=r)
         return float(np.clip(steer, self.settings.min_steer, self.settings.max_steer))
 
+    # project_on_path 함수는 yoo 담당
     @staticmethod
     def project_on_path(path, psi, j, fx, fy):
         """
@@ -1945,6 +1980,7 @@ class MPCNode(Node):
         n = len(psi)
         x, y = path['x'], path['y']
 
+        # seg 함수는 yoo 담당
         def seg(a):
             b = a + 1
             dx, dy = x[b] - x[a], y[b] - y[a]
@@ -2059,6 +2095,7 @@ class MPCNode(Node):
             cost += 1e6
         return collision, cost
 
+    # run_candidate_mpc 함수는 yoo 담당
     def run_candidate_mpc(self, vehicle_state, path, v_target):
         """
         Pure Pursuit 조향이 충돌하지 않으면 그대로 쓴다 (이산 후보 간 튐 방지).
@@ -2098,6 +2135,7 @@ class MPCNode(Node):
     # -----------------------------------------------------------
     # Parameters and Visualization
     # -----------------------------------------------------------
+    # setup_parameters 함수는 yoo 담당
     def setup_parameters(self):
         dp = self.declare_parameter
         dp("real_environment", False)
@@ -2264,6 +2302,7 @@ class MPCNode(Node):
         dp("speed_cmd_decel", 1000.0)
         dp("avoid_approach_decel", 1000.0)
 
+    # viz_publish 함수는 yoo 담당
     def viz_publish(self, pub, msg):
         """Hand a visualization message to the viz thread (or publish now if viz_rate_hz is 0)."""
         if self.viz_rate <= 0.0:
@@ -2272,6 +2311,7 @@ class MPCNode(Node):
         with self.viz_lock:
             self.viz_out[pub] = copy.deepcopy(msg)   # the show_* functions reuse their messages
 
+    # viz_loop 함수는 yoo 담당
     def viz_loop(self):
         period = 1.0 / self.viz_rate
         while rclpy.ok():
@@ -2284,6 +2324,7 @@ class MPCNode(Node):
                 except Exception:  # noqa: BLE001 - shutting down
                     return
 
+    # viz_due 함수는 yoo 담당
     def viz_due(self):
         """Build markers only at viz_rate_hz (building them costs time in the loop too)."""
         if self.viz_rate <= 0.0:
@@ -2294,6 +2335,7 @@ class MPCNode(Node):
         self.last_viz = now
         return True
 
+    # show_waypoints 함수는 yoo 담당
     def show_waypoints(self):
         self.wpts_marker.points = []
         self.wpts_marker.header.frame_id = '/map'
@@ -2308,6 +2350,7 @@ class MPCNode(Node):
                 Point(x=self.waypoints[i, 1], y=self.waypoints[i, 2], z=0.1))
         self.viz_publish(self.wpts_pub, self.wpts_marker)
 
+    # show_reference_traj 함수는 yoo 담당
     def show_reference_traj(self, ref_traj):
         """활성 경로(레이스라인/회피)를 파란 선으로 표시한다. ref_traj: (2+, M)."""
         self.ref_traj_marker.points = []
@@ -2323,6 +2366,7 @@ class MPCNode(Node):
                 Point(x=float(ref_traj[0, i]), y=float(ref_traj[1, i]), z=0.2))
         self.viz_publish(self.ref_traj_pub, self.ref_traj_marker)
 
+    # show_obstacles 함수는 yoo 담당
     def show_obstacles(self, win, obs):
         """DP 가 사용하는 장애물 점(메모리 포함)을 주황 점으로 표시한다."""
         m = Marker()
@@ -2344,6 +2388,7 @@ class MPCNode(Node):
             m.points = [Point(x=float(px), y=float(py), z=0.15) for px, py in xy]
         self.viz_publish(self.obs_pub, m)
 
+    # show_predicted_paths 함수는 yoo 담당
     def show_predicted_paths(self, global_paths, best_idx):
         """후보 궤적 fan 을 빨간 선으로, 선택된 후보를 굵은 흰 선으로 표시한다."""
         marker_array = MarkerArray()
