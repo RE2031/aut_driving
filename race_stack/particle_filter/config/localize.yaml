@@ -38,6 +38,11 @@ particle_filter:
     # EKF(ekf_sim.yaml) 속도 입력을 GT(/car_state/odom_GT) 대신 이것으로 쓴다 (대회 규정: GT 사용 감점)
     twist_from_pose: true
     twist_window: 0.1
+    # (2026-12-13) 차분 속도가 이보다 낮으면(후진) 점프로 보고 버린다. 출발 직후 -11 m/s 가 통과해
+    # EKF -> PF 로 되먹임되어 PF 가 5 m 뒤로 발산했다
+    twist_min_vx: -1.0
+    # 차분 속도의 갱신당 변화를 이 가속도 [m/s^2] 로 자른다 (0 = 끔)
+    twist_max_accel: 15.0
     # MCL 결과(scan 시각)를 최신 odom 시각까지 odom 변화량으로 예측해서 발행 (지연 보상).
     # 꺼 둠: TSPC 가 자체 지연 보상을 하므로 켜면 이중 보상 + LiDAR 정합이 어긋나 유령 장애물이 생겼다
     predict_to_latest_odom: false

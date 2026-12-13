@@ -92,6 +92,8 @@ class ParticleFiler(Node):
         # (2026-12-10) PF 추정 자세의 변화로 속도를 계산해 /pf/pose/odom twist 에 싣는다 (EKF 속도 입력용, GT 대체)
         self.declare_parameter('twist_from_pose', False)
         self.declare_parameter('twist_window', 0.1)
+        self.declare_parameter('twist_min_vx', -1.0)
+        self.declare_parameter('twist_max_accel', 15.0)
         self.declare_parameter('predict_to_latest_odom', True)
         self.declare_parameter('predict_to_now', True)
         self.declare_parameter('predict_max_time', 0.1)
@@ -132,6 +134,9 @@ class ParticleFiler(Node):
         self.SYNC_SCAN_ODOM = bool(self.get_parameter('sync_scan_odom').value)
         self.TWIST_FROM_POSE = bool(self.get_parameter('twist_from_pose').value)
         self.TWIST_WINDOW = float(self.get_parameter('twist_window').value)
+        self.TWIST_MIN_VX = float(self.get_parameter('twist_min_vx').value)
+        self.TWIST_MAX_ACCEL = float(self.get_parameter('twist_max_accel').value)
+        self.pf_twist_t = None
         self.pose_hist = collections.deque()      # (시각, x, y, 연속 theta): PF 추정 자세 이력
         self.pf_twist = (0.0, 0.0, 0.0)           # 차체 기준 (vx, vy, yaw rate)
         self.twist_hold_until = 0.0               # 자세 초기화 직후 수렴하는 동안은 속도 0 으로 둔다 (time.time 기준)
@@ -346,6 +351,7 @@ class ParticleFiler(Node):
         if time.time() < self.twist_hold_until:
             self.pose_hist.clear()
             self.pf_twist = (0.0, 0.0, 0.0)
+            self.pf_twist_t = None
             return
         if self.pose_hist:
             if t <= self.pose_hist[-1][0]:
@@ -362,11 +368,20 @@ class ParticleFiler(Node):
         thm = 0.5 * (th + th0)      # 구간 가운데 헤딩으로 차체 좌표계로 돌린다
         c, s = math.cos(thm), math.sin(thm)
         vx, vy, wz = c * vx_w + s * vy_w, -s * vx_w + c * vy_w, (th - th0) / dt
-        if abs(vx) > 12.0 or abs(vy) > 3.0 or abs(wz) > 10.0:
+        if abs(vx) > 12.0 or vx < self.TWIST_MIN_VX or abs(vy) > 3.0 or abs(wz) > 10.0:
             # 차가 낼 수 없는 속도 = PF 자세가 점프한 것. 이력을 버리고 직전 속도를 유지한다
+            # (후진하지 않으므로 -1 m/s 아래도 점프: 출발 직후 -11 m/s 가 통과해 EKF -> PF 로
+            #  되먹임되어 PF 가 5 m 뒤로 발산했다, b18 seed 7)
             self.pose_hist.clear()
             self.pose_hist.append((t, float(pose[0]), float(pose[1]), th))
             return
+        # 가속도 한계: 한 번에 바뀌는 속도를 TWIST_MAX_ACCEL * (갱신 간격) 으로 자른다
+        if self.TWIST_MAX_ACCEL > 0.0 and self.pf_twist_t is not None:
+            dv = self.TWIST_MAX_ACCEL * max(t - self.pf_twist_t, 1e-3)
+            pvx, pvy, _pw = self.pf_twist
+            vx = min(max(vx, pvx - dv), pvx + dv)
+            vy = min(max(vy, pvy - dv), pvy + dv)
+        self.pf_twist_t = t
         self.pf_twist = (vx, vy, wz)
 
     def publish_pose(self, pose, stamp):
@@ -534,6 +549,7 @@ class ParticleFiler(Node):
         # 자세를 새로 잡으면 이력을 버리고 1 s 동안 속도 0 (점프가 속도로 계산되어 EKF -> PF 로 되먹임되면 발산한다)
         self.pose_hist.clear()
         self.pf_twist = (0.0, 0.0, 0.0)
+        self.pf_twist_t = None
         self.twist_hold_until = time.time() + 1.0
         self.state_lock.release()
 
