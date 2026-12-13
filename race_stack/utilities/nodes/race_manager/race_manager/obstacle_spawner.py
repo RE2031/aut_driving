@@ -19,7 +19,7 @@ from builtin_interfaces.msg import Duration
 from geometry_msgs.msg import Pose, PoseArray
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile
-from std_msgs.msg import Int32
+from std_msgs.msg import Empty, Int32
 from visualization_msgs.msg import Marker, MarkerArray
 
 from race_manager.placement import draw, generate_candidates, parse_recipe
@@ -88,6 +88,9 @@ class ObstacleManager(Node):
         self.markers_pub = self.create_publisher(MarkerArray, '/sim/obstacles/markers', LATCHED)
 
         self.create_subscription(Int32, '/sim/lap_count', self.lap_callback, 10)
+        # The scorer sends this when the car was moved after a collision and the
+        # crossing that followed did not count as a lap
+        self.create_subscription(Empty, '/sim/obstacles/reshuffle', self.reshuffle_callback, 10)
 
         self._log_fingerprint()
 
@@ -227,6 +230,10 @@ class ObstacleManager(Node):
         if msg.data == self.lap:
             return
         self.lap = msg.data
+        self.place()
+
+    def reshuffle_callback(self, _msg: Empty):
+        self.get_logger().info(f'lap {self.lap}: new layout requested after a collision')
         self.place()
 
 

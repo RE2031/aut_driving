@@ -50,8 +50,13 @@ PNG_DPI = 200
 SHEET_RECT = [0.038, 0.055, 0.465, 0.650]
 
 COLW = 40.0
-COLUMNS = (('LAP', 4.0), ('TIME', 13.0), ('GAP', 22.5), ('HITS', 29.0))
+COLUMNS = (('S', 3.0), ('LAP', 8.5), ('TIME', 17.5), ('GAP', 26.5), ('HITS', 31.0))
+# Sessions listed in the sheet's summary line; older ones are counted, not named
+MAX_LISTED_SESSIONS = 4
 MAX_VISIBLE_LAPS = 24
+# How often --watch refreshes the ELAPSED clock; the log itself is still polled
+# at the --watch period
+CLOCK_TICK = 0.05
 
 
 @dataclass(frozen=True)
@@ -127,13 +132,30 @@ def draw(data, track, out_path, fig=None):
     laps = data['laps']
     best = data['best_lap']
 
+    sessions = data.get('sessions') or []
+
     _header(fig, data)
-    _readouts(fig, data, coll, best)
-    _sheet(fig, laps, best)
+    _readouts(fig, data, coll, best, sessions)
+    _sheet(fig, laps, best, sessions)
     _map(fig, data, track)
 
     fig.savefig(out_path, dpi=PNG_DPI, facecolor=PAGE)
     return fig
+
+
+def elapsed_since_start(data, now=None):
+    """Seconds since the timing started, frozen once the run ended; None before it starts."""
+    for key in ('finished_at', 'stopped_at'):
+        if data.get(key) is not None:
+            return float(data[key])
+    t0 = data.get('timing_started_epoch')
+    if t0 is None:
+        return None
+    return max(0.0, (time.time() if now is None else now) - t0)
+
+
+def format_elapsed(seconds):
+    return '—' if seconds is None else f'{seconds:.2f} s'
 
 
 def _header(fig, data):
@@ -142,49 +164,82 @@ def _header(fig, data):
     ax.set_ylim(0, 1)
     ax.text(0.038, 0.54, str(data.get('map') or 'track').upper(), fontsize=18,
             color=INK, family=SANS, fontweight='bold', va='center')
-    meta = f"SEED {data['seed']}   ·   {data['started_at'].replace('T', '   ')}"
-    ax.text(0.962, 0.54, meta, fontsize=9.5, color=MUTED, family=MONO,
-            fontweight='medium', ha='right', va='center')
+    ax.text(0.665, 0.54, data['started_at'].replace('T', '   '), fontsize=9.5,
+            color=MUTED, family=MONO, fontweight='medium', ha='right', va='center')
+    ax.text(0.745, 0.54, 'ELAPSED', fontsize=9, color=MUTED, family=SANS,
+            fontweight='semibold', va='center')
+    # --watch rewrites this one artist every CLOCK_TICK instead of redrawing the page
+    fig.elapsed_text = ax.text(0.962, 0.54, format_elapsed(elapsed_since_start(data)),
+                               fontsize=15, color=INK, family=MONO, fontweight='bold',
+                               ha='right', va='center')
     ax.plot([0, 1], [0.02, 0.02], color=RULE, lw=1.2, clip_on=False)
 
 
-def _readouts(fig, data, coll, best):
+def _readouts(fig, data, coll, best, sessions):
     ax = _panel(fig, [0.038, 0.735, 0.924, 0.145], PAGE)
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
-    ax.text(0.0, 0.82, 'BEST LAP', fontsize=9, color=MUTED, family=SANS,
-            fontweight='semibold', va='center')
-    ax.text(0.0, 0.25, f'{best:.2f}' if best else '—', fontsize=28,
-            color=INK, family=MONO, fontweight='bold', va='center')
+
+    def label(x, text):
+        ax.text(x, 0.82, text, fontsize=9, color=MUTED, family=SANS,
+                fontweight='semibold', va='center')
+
+    def value(x, text, size=22):
+        ax.text(x, 0.25, text, fontsize=size, color=INK, family=MONO,
+                fontweight='bold', va='center')
+
+    label(0.0, 'BEST LAP')
+    value(0.0, f'{best:.2f}' if best else '—', size=28)
     if best:
         ax.text(0.173, 0.22, 's', fontsize=11, color=MUTED, family=SANS,
                 fontweight='semibold', va='center')
 
+    # The session shown is the latest one: still running, or how the last one ended
+    current = sessions[-1] if sessions else None
     ax.plot([0.235, 0.235], [0.08, 0.92], color=RULE, lw=1.0)
-    ax.text(0.278, 0.82, 'LAPS', fontsize=9, color=MUTED, family=SANS,
-            fontweight='semibold', va='center')
-    ax.text(0.278, 0.25, str(data['laps_completed']), fontsize=22, color=INK,
-            family=MONO, fontweight='bold', va='center')
+    label(0.270, 'SESSION')
+    label(0.430, 'SES LAPS')
+    label(0.575, 'SES BEST')
+    if current is None:
+        for x in (0.270, 0.430, 0.575):
+            value(x, '—')
+    else:
+        running = current.get('ended_by') is None
+        value(0.270, str(current['id']))
+        ax.text(0.325, 0.25, 'LIVE' if running else 'ENDED', fontsize=8,
+                color=RACELINE if running else OBSTACLE, family=SANS,
+                fontweight='bold', va='center')
+        value(0.430, str(current['lap_count']))
+        sbest = current.get('best_lap')
+        value(0.575, f'{sbest:.2f}' if sbest is not None else '—')
 
-    ax.plot([0.455, 0.455], [0.08, 0.92], color=RULE, lw=1.0)
-    ax.text(0.500, 0.82, 'HITS', fontsize=9, color=MUTED, family=SANS,
-            fontweight='semibold', va='center')
-    ax.text(0.500, 0.25, str(coll['total']), fontsize=22, color=INK,
-            family=MONO, fontweight='bold', va='center')
-    _summary_kind(ax, 0.665, 'OBS', coll['obstacle'], OBSTACLE, 'o')
-    _summary_kind(ax, 0.835, 'WALL', coll['wall'], WALL, 'x')
+    # obstacle and wall hits share the one HITS readout
+    ax.plot([0.765, 0.765], [0.08, 0.92], color=RULE, lw=1.0)
+    label(0.800, 'HITS')
+    value(0.800, str(coll['total']))
+    for y, marker, color, n in ((0.40, 'o', OBSTACLE, coll['obstacle']),
+                                (0.10, 'x', WALL, coll['wall'])):
+        ax.plot([0.885], [y], marker=marker, ms=5.5, color=color, mew=1.6, ls='none')
+        ax.text(0.902, y, str(n), fontsize=10, color=INK2, family=MONO,
+                fontweight='bold', va='center')
 
 
-def _summary_kind(ax, x, label, value, color, marker):
-    ax.plot([x], [0.80], marker=marker, ms=7, color=color, mew=2,
-            transform=ax.transAxes, clip_on=False)
-    ax.text(x + 0.022, 0.82, label, fontsize=8.5, color=MUTED, family=SANS,
-            fontweight='semibold', va='center', transform=ax.transAxes)
-    ax.text(x, 0.25, str(value), fontsize=19, color=INK2, family=MONO,
-            fontweight='bold', va='center', transform=ax.transAxes)
+def _session_summary(sessions):
+    """One line naming the latest sessions: id, lap count and best of each."""
+    def item(s):
+        sbest = f"{s['best_lap']:.2f}" if s.get('best_lap') is not None else '—'
+        live = ' live' if s.get('ended_by') is None else ''
+        return f"S{s['id']} {s['lap_count']}L {sbest}{live}"
+    listed = sessions[-MAX_LISTED_SESSIONS:]
+    hidden = len(sessions) - len(listed)
+    return (f'+{hidden}  ' if hidden else '') + '   ·   '.join(item(s) for s in listed)
 
 
-def _sheet(fig, laps, best):
+def _session_bests(sessions):
+    return {s['id']: s['best_lap'] for s in sessions if s.get('best_lap') is not None}
+
+
+def _sheet(fig, laps, best, sessions=()):
     ax = _panel(fig, SHEET_RECT)
     if not laps:
         ax.set_xlim(0, 1)
@@ -197,48 +252,75 @@ def _sheet(fig, laps, best):
     rows = len(layout.laps)
     cols = layout.columns
     per_col = math.ceil(rows / cols)
+    # Lines above the column headers: the session summary, then the clipped range
+    lines = []
+    if sessions:
+        lines.append('sessions')
+    if layout.range_label:
+        lines.append('range')
+    top = -2.2 - 0.8 * len(lines)
     height_pt = SHEET_RECT[3] * fig.get_figheight() * 72.0
     width_pt = SHEET_RECT[2] * fig.get_figwidth() * 72.0
-    top_rows = 3.4 if layout.range_label else 2.6
+    top_rows = 2.6 + 0.8 * len(lines)
     by_row = height_pt / (per_col + top_rows) * 0.62
     by_col = width_pt / (COLW * cols * 0.57)
     size = max(8.5, min(11.5, by_row, by_col))
 
     ax.set_xlim(0, COLW * cols)
-    ax.set_ylim(per_col + 0.45, -3.0 if layout.range_label else -2.2)
+    ax.set_ylim(per_col + 0.45, top)
 
-    if layout.range_label:
-        ax.text(0.5, -2.35, layout.range_label, fontsize=7.5, color=MUTED,
-                family=SANS, fontweight='semibold', ha='left', va='center')
-        if layout.pinned_best:
-            pinned = layout.pinned_best
-            ax.text(COLW * cols - 1.5, -2.35,
-                    f"BEST  LAP {pinned['lap']}  ·  {pinned['time']:.2f} s",
-                    fontsize=8.0, color=INK2, family=MONO, fontweight='bold',
-                    ha='right', va='center')
+    for n, kind in enumerate(lines):
+        y = -2.35 - 0.8 * n
+        if kind == 'sessions':
+            ax.text(0.5, y, _session_summary(sessions), fontsize=7.8, color=INK2,
+                    family=MONO, fontweight='bold', ha='left', va='center')
+        else:
+            ax.text(0.5, y, layout.range_label, fontsize=7.5, color=MUTED,
+                    family=SANS, fontweight='semibold', ha='left', va='center')
+            if layout.pinned_best:
+                pinned = layout.pinned_best
+                ax.text(COLW * cols - 1.5, y,
+                        f"BEST  LAP {pinned['lap']}  ·  {pinned['time']:.2f} s",
+                        fontsize=8.0, color=INK2, family=MONO, fontweight='bold',
+                        ha='right', va='center')
 
+    sbests = _session_bests(sessions)
     for c in range(cols):
         ox = c * COLW
         for label, cx in COLUMNS:
-            ax.text(ox + cx, -1.5, label, fontsize=size * 0.86, color=MUTED,
-                    family=SANS, fontweight='semibold', ha='right', va='center')
+            # HITS markers grow rightwards from cx, so its header starts there too
+            hits = label == 'HITS'
+            ax.text(ox + cx - (0.6 if hits else 0.0), -1.5, label, fontsize=size * 0.86,
+                    color=MUTED, family=SANS, fontweight='semibold',
+                    ha='left' if hits else 'right', va='center')
         ax.plot([ox + 0.5, ox + COLW - 2.0], [-1.0, -1.0], color=RULE, lw=1.0)
 
+        prev_session = None
         for i, l in enumerate(layout.laps[c * per_col:(c + 1) * per_col]):
-            top = best is not None and math.isclose(l['time'], best, abs_tol=0.0005)
-            if top:
+            top_lap = best is not None and math.isclose(l['time'], best, abs_tol=0.0005)
+            if top_lap:
                 ax.add_patch(Rectangle((ox + 0.5, i - 0.42), COLW - 2.5, 0.84,
                                        color=LIFT, zorder=0))
+            sid = l.get('session')
+            # a rule where one session gives way to the next
+            if i and sid is not None and sid != prev_session:
+                ax.plot([ox + 0.5, ox + COLW - 2.0], [i - 0.5, i - 0.5],
+                        color=RULE, lw=0.8, zorder=1)
+            prev_session = sid
+            session_best = (sid is not None and not l.get('partial') and sid in sbests
+                            and math.isclose(l['time'], sbests[sid], abs_tol=0.0005))
             cells = (
-                (COLUMNS[0][1], str(l['lap']), MUTED),
-                (COLUMNS[1][1], f"{l['time']:.2f}", MUTED if l.get('partial') else INK),
-                (COLUMNS[2][1], _gap_label(l, best), INK2),
+                (COLUMNS[0][1], str(sid) if sid is not None else '·', MUTED, top_lap),
+                (COLUMNS[1][1], str(l['lap']), MUTED, top_lap),
+                (COLUMNS[2][1], f"{l['time']:.2f}", MUTED if l.get('partial') else INK,
+                 top_lap or session_best),
+                (COLUMNS[3][1], _gap_label(l, best), INK2, top_lap),
             )
-            for cx, text, color in cells:
+            for cx, text, color, bold in cells:
                 ax.text(ox + cx, i, text, fontsize=size, color=color,
                         family=MONO, ha='right', va='center', zorder=2,
-                        fontweight='bold' if top else 'medium')
-            _hit_markers(ax, ox + COLUMNS[3][1], i, l)
+                        fontweight='bold' if bold else 'medium')
+            _hit_markers(ax, ox + COLUMNS[4][1], i, l)
 
 
 def _hit_markers(ax, x, y, lap):
@@ -303,10 +385,13 @@ def watch(args, period):
     fig = track = None
     shown, stamp = None, None
     print(f'watching every {period:g} s — close the window to stop')
+    data = None
+    next_poll = 0.0
 
     while True:
-        path = args.log or find_newest()
+        path = args.log or find_newest() if time.monotonic() >= next_poll else None
         if path is not None:
+            next_poll = time.monotonic() + period
             try:
                 mtime = os.path.getmtime(path)
             except OSError:
@@ -314,11 +399,12 @@ def watch(args, period):
             if mtime is not None and (path != shown or mtime != stamp):
                 try:
                     with open(path) as f:
-                        data = json.load(f)
+                        fresh = json.load(f)
                 except (OSError, ValueError):
                     # The scorer swaps the file atomically; on a bad read just try next tick
-                    data = None
-                if data is not None:
+                    fresh = None
+                if fresh is not None:
+                    data = fresh
                     if path != shown:
                         track = Track(args.waypoints or data['waypoints_file'])
                         shown = path
@@ -333,7 +419,10 @@ def watch(args, period):
 
         if fig is not None and not plt.fignum_exists(fig.number):
             return
-        plt.pause(period)
+        if fig is not None and data is not None:
+            fig.elapsed_text.set_text(format_elapsed(elapsed_since_start(data)))
+            fig.canvas.draw_idle()
+        plt.pause(CLOCK_TICK)
 
 
 def main():

@@ -34,3 +34,10 @@ scorer:
   ros__parameters:
     teleport_m: 1.5                # 이보다 크게 순간이동하면 운영자가 차를 옮긴 것으로 보고 그 랩을 무효 처리
     odom_topic: /car_state/odom_GT
+    time_limit_s: 180.0            # 첫 결승선 통과(첫 session 시작) 후 이 시간이 지나면 기록 종료.
+                                   # 진행 중인 session 도 이 순간 멈춘다
+    session_max_laps: 10           # driving session = 충돌 없이 이어진 랩들. 충돌·수동 이동 또는
+                                   # 이 랩 수에 도달하면 session 종료, 다음 무충돌 랩부터 새 session.
+                                   # 수동 이동 뒤 partial 랩은 어느 session 에도 포함하지 않음
+    session_restart_back_m: 3.0    # 충돌 후 수동 이동 위치의 s 가 (충돌 지점 s - 이 값) 보다 작을 때만
+                                   # 새 session 이 열린다 (차가 다시 움직이는 순간 LIVE)
