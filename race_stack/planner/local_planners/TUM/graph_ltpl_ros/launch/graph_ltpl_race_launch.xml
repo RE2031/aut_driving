@@ -1,0 +1,36 @@
+<launch>
+  <!-- Replacement for head_to_head_launch.xml: controller + perception + graph_ltpl (NO state_machine, NO spline_planner).
+       Start base_system first:  ros2 launch stack_master base_system_launch.xml map_name:=berlin pose_source:=gt
+       then:                     ros2 launch graph_ltpl_ros graph_ltpl_race_launch.xml racecar_version:=SIM -->
+  <arg name="racecar_version" default="NUC2" />
+  <arg name="LU_table" default="SIM_linear" />
+  <arg name="ctrl_algo" default="MAP" description="MAP / PP (STMPC once it is ported)" />
+  <arg name="map_name" default="" />
+  <arg name="raceline_key" default="global_traj_wpnts_iqp" />
+  <arg name="obstacle_source" default="perception" description="perception | sim | none" />
+  <arg name="perception" default="true" description="start detect + tracking (needed for obstacle_source:=perception)" />
+  <arg name="params" default="$(find-pkg-share graph_ltpl_ros)/config/graph_ltpl_params.yaml" />
+
+  <include file="$(find-pkg-share controller_cpp)/launch/controller_launch.xml">
+    <arg name="mode" value="$(var ctrl_algo)" />
+    <arg name="racecar_version" value="$(var racecar_version)" />
+    <arg name="LU_table" value="$(var LU_table)" />
+  </include>
+
+  <include file="$(find-pkg-share graph_ltpl_ros)/launch/graph_ltpl_launch.xml">
+    <arg name="map_name" value="$(var map_name)" />
+    <arg name="raceline_key" value="$(var raceline_key)" />
+    <arg name="obstacle_source" value="$(var obstacle_source)" />
+    <arg name="output_mode" value="local_waypoints" />
+    <arg name="params" value="$(var params)" />
+  </include>
+
+  <group if="$(var perception)">
+    <include file="$(find-pkg-share perception)/launch/perception_launch.xml">
+      <arg name="param_file" value="$(find-pkg-share stack_master)/config/opponent_tracker_params.yaml" />
+    </include>
+    <include file="$(find-pkg-share perception_cpp)/launch/perception_launch.xml">
+      <arg name="param_file" value="$(find-pkg-share stack_master)/config/opponent_tracker_params_cpp.yaml" />
+    </include>
+  </group>
+</launch>

@@ -1,0 +1,45 @@
+# graph_ltpl_ros node parameters (see README for what each one does)
+graph_ltpl_planner:
+  ros__parameters:
+    # ---- inputs ----
+    raceline_topic: /global_waypoints
+    pose_topic: /car_state/pose
+    odom_topic: /car_state/odom
+    obstacle_source: perception        # perception | sim (ground truth /sim/obstacles) | none
+    perception_topic: /perception/obstacles
+    sim_obstacle_topic: /sim/obstacles
+    sim_obstacle_size: 0.30
+    # ---- outputs ----
+    output_mode: local_waypoints       # local_waypoints (replaces state_machine) | otwpnts (replaces spline_planner) | both
+    local_waypoints_topic: /local_waypoints
+    state_topic: /state
+    otwpnts_topic: /planner/avoidance/otwpnts
+    state_straight: GB_TRACK
+    state_overtake: OVERTAKE
+    state_follow: GB_TRACK
+    wpnt_spacing: 0.1
+    min_output_length: 8.0
+    speed_scale: 1.0
+    raceline_speed_cap: 0.0
+    publish_markers: true
+    # ---- planner ----
+    plan_rate_hz: 20.0
+    veh_mass: 3.5
+    veh_dragcoeff: 0.0136
+    ax_max: 8.0                        # graph_ltpl velocity planner limits (sim mu ~1.05 -> ~10 m/s^2 peak)
+    ay_max: 9.0
+    ax_max_machine: 8.0
+    vel_max: 12.0
+    gg_scale: 1.0
+    safety_d: 1.4                      # stop 1.4 m + car length behind a blocking obstacle: room to swing round without reverse (b15 seeds 7, 2026)
+    obstacle_radius: 0.21              # min radius used for perception obstacles
+    obstacle_inflation: 0.09           # + veh_width/2 (0.22, veh_width 0.44) = 0.31 m, the clearance TOMPC's corridor keeps
+                                       # (half_width 0.155 + margin 0.10 + lateral_pad 0.05): one rule for both
+    obstacle_horizon_m: 12.0
+    obstacle_behind_m: 0.5
+    follow_reset_time: 0.8
+    reset_any_action: true             # standstill reset for every action (straight that ends in a stop, too)
+    stop_margin: 1.0                   # m, a trajectory ending in a stop stops this much earlier (no reversing)
+    stop_decel: 5.0                    # m/s^2
+    bound_margin: 0.08                 # lattice nodes keep veh_width/2 (0.17) + this from the walls: path
+                                       # centre >= 0.25 m (0.18 m put the car 1.5 cm off the wall at s~21, t33)

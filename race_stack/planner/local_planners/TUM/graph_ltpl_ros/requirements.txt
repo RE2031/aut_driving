@@ -1,0 +1,6 @@
+# pip install -r requirements.txt   (inside the docker image, python 3.10)
+# numpy / scipy come from ROS (apt). Do NOT upgrade numpy to 2.x in the ROS image.
+python-igraph>=0.10,<0.12
+trajectory-planning-helpers==0.79
+# quadprog 0.1.12/0.1.13 wheels are broken on some systems (undefined symbol qpgen2_) -> pin
+quadprog==0.1.11

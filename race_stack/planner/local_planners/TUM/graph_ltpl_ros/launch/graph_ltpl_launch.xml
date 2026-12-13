@@ -1,0 +1,21 @@
+<launch>
+  <!-- graph_ltpl_ros planner only.
+       ros2 launch graph_ltpl_ros graph_ltpl_launch.xml map_name:=berlin obstacle_source:=perception output_mode:=local_waypoints -->
+  <arg name="map_name" default="" description="if set, the raceline is read from stack_master/maps/MAP_NAME/global_waypoints.json instead of /global_waypoints" />
+  <arg name="raceline_key" default="global_traj_wpnts_iqp" description="global_traj_wpnts_iqp | global_traj_wpnts_sp | ... (only with map_name)" />
+  <arg name="obstacle_source" default="perception" description="perception | sim | none" />
+  <arg name="output_mode" default="local_waypoints" description="local_waypoints | otwpnts | both" />
+  <arg name="params" default="$(find-pkg-share graph_ltpl_ros)/config/graph_ltpl_params.yaml" />
+
+  <let name="maps_root" value="$(find-pkg-prefix stack_master)/../../stack_master/maps" />
+  <let name="wpnts_json" value="$(eval '\'$(var maps_root)/$(var map_name)/global_waypoints.json\' if \'$(var map_name)\' != \'\' else \'\'')" />
+
+  <node pkg="graph_ltpl_ros" exec="graph_ltpl_node" name="graph_ltpl_planner" output="screen">
+    <env name="OPENBLAS_NUM_THREADS" value="1" />
+    <param from="$(var params)" />
+    <param name="waypoints_json" value="$(var wpnts_json)" />
+    <param name="raceline_key" value="$(var raceline_key)" />
+    <param name="obstacle_source" value="$(var obstacle_source)" />
+    <param name="output_mode" value="$(var output_mode)" />
+  </node>
+</launch>
