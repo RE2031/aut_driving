@@ -322,7 +322,13 @@ class StaticDynamic(Node):
 
         ObstacleSD.ttl = 20
         # ObstacleSD.ttl = 5
-        ObstacleSD.min_nb_meas = 10
+        # measurements before an obstacle is classified and published. 10 (11 scans, ~0.37 s at
+        # the detector's ~30 Hz) let the car close 2 m at 6 m/s before an obstacle seen behind
+        # another one was reported (TOMPC sim b2 seed 1); raw detections were clean while
+        # driving (no false one over 2 frames). Set here, not in the yaml: the node declares
+        # overrides automatically, so a yaml value would collide with delcare_dyn_parameters
+        # (and the yaml's "perception" key matches no node anyway). Was 10.
+        ObstacleSD.min_nb_meas = 3
         # ObstacleSD.min_nb_meas = 10
         
 

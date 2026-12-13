@@ -11,7 +11,14 @@ detect:
     # max_obs_size: 0.4
     max_obs_size: 0.7
 
-    max_viewing_distance: 7.0
+    # 10 m: the TOMPC visibility cap (tompc_vis_max_range 10) assumes an obstacle in line of sight
+    # within 10 m is detected. With 7 m an obstacle 7-10 m ahead was in sight but not reported, and
+    # one past the finish line came 3.4 m ahead at 6.4 m/s, too late to swerve (t52). Was 7.0.
+    max_viewing_distance: 10.0
     # boundaries_inflation: -0.2
     # boundaries_inflation: 1.0
     boundaries_inflation: 0.2
+    # map pose of the scan from the particle filter, not from the simulator's ground-truth TF of
+    # the scan frame (ego_racecar/laser). The PF's TF "laser" is really base_link, so the scan frame
+    # is pf_laser = laser + 0.27 m forward (static TF in tum_tompc_launch.xml). Empty = scan frame_id.
+    tf_scan_frame: "pf_laser"

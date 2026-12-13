@@ -84,6 +84,12 @@ public:
     max_obs_size_ = this->declare_parameter<double>("max_obs_size", 0.5);
     max_viewing_distance_ = this->declare_parameter<double>("max_viewing_distance", 9.0);
     boundaries_inflation_ = this->declare_parameter<double>("boundaries_inflation", 0.1);
+    // Frame whose map pose places the scan. Empty: the scan's own frame_id. In the gym the
+    // scan frame is ego_racecar/laser, whose map pose comes from the simulator's ground-truth
+    // TF (map -> ego_racecar/base_link); "laser" is the particle filter's estimate (map -> laser).
+    tf_scan_frame_ = this->declare_parameter<std::string>("tf_scan_frame", "");
+    center_push_ = this->declare_parameter<double>("center_push", 0.4);
+    center_push_max_ = this->declare_parameter<double>("center_push_max", 0.15);
 
     // 동적 파라미터 콜백
     param_cb_handle_ = this->add_on_set_parameters_callback(
@@ -228,7 +234,7 @@ private:
     try {
       auto tr_scan = tf_buffer_->lookupTransform(
         "map",
-        scan_->header.frame_id,
+        scan_tf_frame_(),
         rclcpp::Time(scan_->header.stamp),                 // 스캔 타임스탬프
         rclcpp::Duration::from_seconds(0.3)                // 타임아웃
       );
@@ -243,7 +249,7 @@ private:
       try {
         auto tr_latest = tf_buffer_->lookupTransform(
           "map",
-          scan_->header.frame_id,
+          scan_tf_frame_(),
           tf2::TimePointZero,                               // 최신
           tf2::durationFromSec(0.3)                         // 타임아웃
         );
@@ -377,6 +383,13 @@ private:
 
       // 레이저 프레임 중심
       Eigen::Vector2f c_l = mu.transpose();
+      // the scan sees only the near faces, so their mean sits short of the object's centre
+      // along the ray (live: 0.12-0.14 m for 0.3 m boxes at all ranges): push it back by a
+      // share of the visible extent, capped
+      if (center_push_ > 0.0 && c_l.norm() > 1e-3) {
+        float push = std::min((float)center_push_ * len_major, (float)center_push_max_);
+        c_l += c_l.normalized() * push;
+      }
       // 맵 프레임
       Eigen::Vector2f c_m = R2 * c_l + t2;
       float theta_l = std::atan2(v_major.y(), v_major.x());
@@ -536,6 +549,12 @@ private:
 
   // TF
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
+  std::string tf_scan_frame_;
+  double center_push_{0.4};
+  double center_push_max_{0.15};
+  std::string scan_tf_frame_() const {
+    return tf_scan_frame_.empty() ? scan_->header.frame_id : tf_scan_frame_;
+  }
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
 
   // 스캔/메타
