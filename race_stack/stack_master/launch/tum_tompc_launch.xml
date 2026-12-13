@@ -1,0 +1,72 @@
+<launch>
+  <!-- One planner + one controller for time trials with static obstacles:
+         planner    : TUM graph-based local trajectory planner (graph_ltpl_ros), replaces state_machine
+         controller : time-optimal MPC (controller_manager mode TOMPC) tracking the planner's path
+       Nothing here reads ground truth: obstacles come from LiDAR (perception_cpp detect, map pose of the
+       scan from the particle filter's TF, see tf_scan_frame in opponent_tracker_params_cpp.yaml), the car
+       pose from the particle filter (/car_state/pose), the velocity from the EKF (/car_state/odom).
+       Start base_system first:
+         ros2 launch stack_master base_system_launch.xml map_name:=berlin racecar_version:=SIM
+       then this file. See docs/TUM_TOMPC_SIM_SETUP.md. -->
+  <!-- Defaults are for the f1tenth_gym simulator. On the car: tompc_racecar_version:=NUC5 and
+       tompc_speed_lead_kp_up/down:=0.0 (or the VESC speed loop's own gains). -->
+  <arg name="tompc_racecar_version" default="SIM" description="forzaeth_mpc config set: the folder stack_master/config/NAME" />
+  <arg name="tompc_floor" default="dubi" />
+  <!-- gym speed P loop (sim_params.yaml): kp = 10 a_max / v_max accelerating, 10 a_max / |v_min| braking -->
+  <arg name="tompc_speed_lead_kp_up" default="4.755" />
+  <arg name="tompc_speed_lead_kp_down" default="19.02" />
+  <!-- speed caps (blocked corridor, planner, visibility) are reached braking at most this hard -->
+  <arg name="tompc_cap_decel" default="6.0" />
+  <!-- TOMPC chooses its own line only within this far of the planner's path (soft) [m] -->
+  <arg name="tompc_path_band" default="0.4" />
+  <!-- age of the PF/EKF state; the controller predicts the state this far ahead [s] -->
+  <arg name="tompc_state_latency" default="0.025" />
+  <!-- slow down where walls hide the path ahead: stop within the visible stretch -->
+  <arg name="tompc_vis_enabled" default="true" />
+  <arg name="tompc_vis_decel" default="6.0" />
+  <arg name="tompc_vis_latency" default="0.4" />
+  <arg name="tompc_vis_margin" default="1.0" />
+  <arg name="tompc_vis_max_range" default="10.0" />
+  <arg name="graph_params" default="$(find-pkg-share graph_ltpl_ros)/config/graph_ltpl_params.yaml" />
+
+  <!-- planner: publishes /local_waypoints (with Frenet d_m) and /state -->
+  <include file="$(find-pkg-share graph_ltpl_ros)/launch/graph_ltpl_launch.xml">
+    <arg name="obstacle_source" value="perception" />
+    <arg name="output_mode" value="local_waypoints" />
+    <arg name="params" value="$(var graph_params)" />
+  </include>
+
+  <!-- The particle filter publishes its estimate as TF map -> laser, but the pose it puts there is
+       base_link (particle_filter.py moves the laser pose back by 0.27 m before publishing). The scan
+       is taken 0.27 m ahead of it (scan_distance_to_base_link in sim.yaml), so detect transforms the
+       scan through this frame. Without it every obstacle lands ~0.27 m behind its true place. -->
+  <arg name="pf_laser_offset_x" default="0.27" />
+  <node pkg="tf2_ros" exec="static_transform_publisher" name="pf_laser_tf"
+        args="--x $(var pf_laser_offset_x) --y 0 --z 0 --yaw 0 --pitch 0 --roll 0 --frame-id laser --child-frame-id pf_laser" />
+
+  <!-- perception: LiDAR detection + tracking -> /perception/obstacles -->
+  <include file="$(find-pkg-share perception)/launch/perception_launch.xml">
+    <arg name="param_file" value="$(find-pkg-share stack_master)/config/opponent_tracker_params.yaml" />
+  </include>
+  <include file="$(find-pkg-share perception_cpp)/launch/perception_launch.xml">
+    <arg name="param_file" value="$(find-pkg-share stack_master)/config/opponent_tracker_params_cpp.yaml" />
+  </include>
+
+  <!-- controller: TOMPC on the global raceline, corridor from the planner's path -->
+  <include file="$(find-pkg-share controller)/launch/controller_launch.xml">
+    <arg name="mode" value="TOMPC" />
+    <arg name="LU_table" value="SIM_linear" />
+    <arg name="tompc_racecar_version" value="$(var tompc_racecar_version)" />
+    <arg name="tompc_floor" value="$(var tompc_floor)" />
+    <arg name="tompc_speed_lead_kp_up" value="$(var tompc_speed_lead_kp_up)" />
+    <arg name="tompc_speed_lead_kp_down" value="$(var tompc_speed_lead_kp_down)" />
+    <arg name="tompc_cap_decel" value="$(var tompc_cap_decel)" />
+    <arg name="tompc_path_band" value="$(var tompc_path_band)" />
+    <arg name="tompc_state_latency" value="$(var tompc_state_latency)" />
+    <arg name="tompc_vis_enabled" value="$(var tompc_vis_enabled)" />
+    <arg name="tompc_vis_decel" value="$(var tompc_vis_decel)" />
+    <arg name="tompc_vis_latency" value="$(var tompc_vis_latency)" />
+    <arg name="tompc_vis_margin" value="$(var tompc_vis_margin)" />
+    <arg name="tompc_vis_max_range" value="$(var tompc_vis_max_range)" />
+  </include>
+</launch>

@@ -1,0 +1,19 @@
+# f1tenth_gym's tire, written as Pacejka for TOMPC (racecar_version SIM).
+# gym's single-track model uses LINEAR tires, F_y = mu * C_S * F_z * alpha with
+# C_Sf 4.718 and C_Sr 5.4562 and mu 1.0489 (stack_master/config/SIM/sim_params.yaml). These
+# values give B*C*D = C_S with B small enough that D*sin(C*atan(B*alpha)) is linear to <0.4 %
+# up to alpha = 1 rad.
+# The NUC5 copy used before had the rear 2x too stiff (B*C*D = 11.2) and both axles
+# saturating: TOMPC then modelled a strong understeerer, the gym car is close to neutral,
+# and the closed loop weaved at ~2 Hz until it spun (live t35, t37). Offline (gym plant,
+# 75 ms actuation delay): yaw-rate residual 0.51 -> 0.35, lap 9.4 -> 8.8 s.
+Bf: 0.1
+Br: 0.1
+Cf: 1.0
+Cr: 1.0
+Df: 47.18
+Dr: 54.562
+Ef: 0.0
+Er: 0.0
+floor: dubi
+friction_coeff: 1.0489
