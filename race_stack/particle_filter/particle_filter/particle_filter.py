@@ -130,6 +130,8 @@ class ParticleFiler(Node):
         self.AUTO_HEADINGS        = max(int(self.get_parameter('auto_init_headings').value), 8)
         self.AUTO_HYP             = max(int(self.get_parameter('auto_init_hypotheses').value), 1)
         self.pose_initialized = False   # set by /initialpose or by auto_init
+        # scans stamped up to this time [s] were taken before the last /initialpose: skip them
+        self.reset_until = -1.0
         self.TIMING_PERIOD        = float(self.get_parameter('timing_log_period').value)
         self.tm = {'n': 0, 'mcl': 0.0, 'total': 0.0, 'age': 0.0, 'age_max': 0.0, 't0': time.time()}
 
@@ -415,6 +417,13 @@ class ParticleFiler(Node):
             pose = self.odom_pose_at(t)
             if pose is None:
                 return
+            if t <= self.reset_until:
+                # taken before the /initialpose (at the old place): scoring the new particles
+                # with it keeps the ones that happen to fit the old view, and a standing car
+                # never leaves that wrong pose. Only move the motion reference along.
+                self.scan_odom_pose = pose
+                self.last_scan_t = t
+                return
             if self.scan_odom_pose is not None:
                 if self.MOTION_SOURCE == 'twist':
                     self.odometry_data = self.twist_motion(self.last_scan_t, t)
@@ -540,6 +549,8 @@ class ParticleFiler(Node):
         '''
         self.get_logger().info('SETTING POSE')
         self.pose_initialized = True
+        # the simulator car jumps on the same message; 0.1 s covers scans already in flight
+        self.reset_until = self.get_clock().now().nanoseconds * 1e-9 + 0.1
         self.get_logger().info(str([pose.position.x, pose.position.y]))
         self.state_lock.acquire()
         self.weights = np.ones(self.MAX_PARTICLES) / float(self.MAX_PARTICLES)
