@@ -26,6 +26,8 @@ from tf_transformations import quaternion_from_euler
 from stack_master.parameter_event_handler import ParameterEventHandler
 
 from typing import List, Dict, Union
+from dataclasses import fields
+import json
 
 # This could be external utils functions
 def return_param_value(p: ParameterValue) -> Union[None, bool, int, str, float, List]:
@@ -79,7 +81,9 @@ class Controller(Node):
         self.map_path = self.get_remote_parameter('global_parameters', 'map_path')
         self.racecar_version = self.get_remote_parameter('global_parameters', 'racecar_version')
         self.sim = self.get_remote_parameter('global_parameters', 'sim')
-        self.state_machine_rate = self.get_remote_parameter('state_machine', 'rate_hz')
+        # TOMPC runs with the TUM graph planner in place of the state machine
+        if self.get_parameter('mode').value != "TOMPC":
+            self.state_machine_rate = self.get_remote_parameter('state_machine', 'rate_hz')
 
         # variables
         self.rate = 40.0
@@ -109,6 +113,14 @@ class Controller(Node):
         self.position_in_map = None
         self.position_in_map_frenet = None
         self.waypoint_safety_counter = 0
+        # used by TOMPC only
+        self.global_wpnts = None
+        self.v_y_now = 0.0
+        self.yaw_rate_now = 0.0
+        self.obstacles_frenet = []
+        self.local_path_sn = None
+        self.local_path_v = None
+        self.tompc = None
         
         # buffers for improved computation
         self.waypoint_array_buf = MarkerArray()
@@ -128,6 +140,13 @@ class Controller(Node):
             self.get_logger().info("Initializing FTG controller")
             self.init_ftg_controller()
             self.prioritize_dyn = False
+        elif self.mode == "TOMPC":
+            # the solver needs the raceline and the car pose, so it is built after
+            # wait_for_messages(), see init_tompc_controller
+            self.get_logger().info("TOMPC controller selected")
+            self.prioritize_dyn = False
+            self.tompc_pred_pub = self.create_publisher(Path, 'tompc/prediction', 10)
+            self.tompc_status_pub = self.create_publisher(String, 'tompc/status', 10)
         else:
             self.get_logger().error(f"Invalid mode: {self.mode}")
             return
@@ -148,7 +167,13 @@ class Controller(Node):
         
         #Init converter
         self.converter = FrenetConverter(self.waypoints[:, 0], self.waypoints[:, 1], self.waypoints[:, 2])
-            
+
+        if self.mode == "TOMPC":
+            self.init_tompc_controller()
+            self.create_timer(1/self.rate, self.control_loop)
+            self.get_logger().info("Controller ready")
+            return
+
         # dyn params
         self.param_handler = ParameterEventHandler(self)
         self.callback_handle = self.param_handler.add_parameter_event_callback(
@@ -374,6 +399,47 @@ class Controller(Node):
 
 
 
+    def init_tompc_controller(self):
+        """Builds the time-optimal MPC on the global raceline. Imports acados only here."""
+        from controller.tompc_bridge import TompcBridge, TompcBridgeParams
+
+        p = TompcBridgeParams()
+        for f in fields(TompcBridgeParams):
+            value = self.get_parameter('tompc_' + f.name).value
+            if value is not None and value != "":
+                setattr(p, f.name, type(getattr(p, f.name))(value))
+        if not p.config_dir and not os.environ.get("FORZAETH_MPC_CONFIG"):
+            # the source tree, as race_manager finds the maps: the installed share folder
+            # flattens config/<car>/pacejka/<floor>/, which forzaeth_mpc needs
+            from ament_index_python import get_package_prefix
+            p.config_dir = os.path.normpath(os.path.join(
+                get_package_prefix('stack_master'), '..', '..', 'stack_master', 'config'))
+        self.get_logger().info(f"TOMPC parameters: {p}")
+
+        s, d = self.position_in_map_frenet[0], self.position_in_map_frenet[1]
+        self.get_logger().info("Generating and compiling the TOMPC solver...")
+        occupancy = None
+        if p.footprint_enabled:
+            from nav_msgs.msg import OccupancyGrid
+            from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
+            from rclpy.wait_for_message import wait_for_message
+            qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                             reliability=ReliabilityPolicy.RELIABLE)
+            ok, grid = wait_for_message(OccupancyGrid, self, '/map', qos_profile=qos, time_to_wait=10.0)
+            if ok:
+                g = np.asarray(grid.data, dtype=np.int16).reshape(grid.info.height, grid.info.width)
+                # unknown (-1) counts as wall
+                occupancy = ((g >= 50) | (g < 0), float(grid.info.resolution),
+                             (grid.info.origin.position.x, grid.info.origin.position.y))
+                self.get_logger().info("TOMPC footprint: wall room from /map")
+            else:
+                self.get_logger().warn("TOMPC footprint: no /map within 10 s, point margin only")
+        self.tompc = TompcBridge(self.global_wpnts, np.array([s, d, 0.0]), self.rate, p,
+                                 occupancy=occupancy)
+        self.get_logger().info(
+            f"TOMPC ready: N={self.tompc.mpc.tompc_config.N}, "
+            f"horizon={self.tompc.mpc.tompc_config.s_horizon} m")
+
     def get_remote_parameter(self, remote_node_name, param_name):
         cli = self.create_client(GetParameters, remote_node_name + '/get_parameters')
         while not cli.wait_for_service(timeout_sec=1):
@@ -381,9 +447,17 @@ class Controller(Node):
         req = GetParameters.Request()
         req.names = [param_name]
         future = cli.call_async(req)
-
+        # a request sent right after discovery is sometimes lost: spin with a timeout and
+        # send again, rather than block in spin_once forever (2 of 4 live starts hung, b12)
+        import time as _time
+        t_sent = _time.monotonic()
         while rclpy.ok():
-            rclpy.spin_once(self)
+            rclpy.spin_once(self, timeout_sec=0.1)
+            if not future.done() and _time.monotonic() - t_sent > 2.0:
+                self.get_logger().info(f'no answer for {remote_node_name}/{param_name}, asking again')
+                future = cli.call_async(req)
+                t_sent = _time.monotonic()
+                continue
             if future.done():
                 try:
                     res = future.result()
@@ -450,8 +524,15 @@ class Controller(Node):
     def track_length_cb(self, data:WpntArray):
         self.track_length = data.wpnts[-1].s_m
         self.waypoints = np.array([[wpnt.x_m, wpnt.y_m, wpnt.psi_rad] for wpnt in data.wpnts])
+        # the layout TOMPC takes: [x, y, vx, kappa, s, d_left, d_right]
+        self.global_wpnts = np.array([[w.x_m, w.y_m, w.vx_mps, w.kappa_radpm, w.s_m,
+                                       w.d_left, w.d_right] for w in data.wpnts])
 
     def obstacle_cb(self, data:ObstacleArray):
+        # (id, s, d, radius) of every obstacle, for the TOMPC corridor
+        self.obstacles_frenet = [
+            (o.id, o.s_center, o.d_center, 0.5 * max(o.size, o.d_left - o.d_right))
+            for o in data.obstacles]
         if len(data.obstacles) > 0 and \
             self.position_in_map_frenet is not None and len(self.position_in_map_frenet) and \
             self.track_length is not None:
@@ -478,6 +559,8 @@ class Controller(Node):
 
     def odom_cb(self, data: Odometry):
         self.speed_now = data.twist.twist.linear.x
+        self.v_y_now = data.twist.twist.linear.y
+        self.yaw_rate_now = data.twist.twist.angular.z
 
     def car_state_cb(self, data: PoseStamped):
         x = data.pose.position.x
@@ -504,6 +587,9 @@ class Controller(Node):
                 self.waypoint_list_in_map.append([waypoint_in_map[0], waypoint_in_map[1], speed, 0, waypoint.s_m, waypoint.kappa_radpm, waypoint.psi_rad, waypoint.ax_mps2])
         self.waypoint_array_in_map = np.array(self.waypoint_list_in_map)
         self.waypoint_safety_counter = 0
+        # the local path in Frenet [s, d], in path order (the graph planner fills d_m)
+        self.local_path_sn = np.array([[w.s_m, w.d_m] for w in data.wpnts]) if len(data.wpnts) else None
+        self.local_path_v = np.array([w.vx_mps for w in data.wpnts]) if len(data.wpnts) else None
 
     def imu_cb(self, data):
         # save acceleration in a rolling buffer
@@ -590,6 +676,55 @@ class Controller(Node):
         #     self.gap_data.publish(pid_msg)
         return speed, steering_angle
 
+    def tompc_cycle(self):
+        speed, steer, _accel = self.tompc.step(
+            self.state, self.position_in_map, self.waypoint_array_in_map, self.speed_now,
+            self.position_in_map_frenet, self.v_y_now, self.yaw_rate_now,
+            self.obstacles_frenet, path_sn=self.local_path_sn, path_v=self.local_path_v)
+        info = self.tompc.info
+        if info.status not in (0, 2):
+            self.get_logger().warning(
+                f"[TOMPC] solver status {info.status}"
+                f"{' (pure pursuit driving)' if info.pure_pursuit else ''}",
+                throttle_duration_sec=1.0)
+        if info.degraded:
+            self.get_logger().warning(
+                f"[TOMPC] corridor blocked={info.blocked} violation={info.violation:.3f} m, "
+                f"speed capped to {self.tompc.p.degraded_speed} m/s", throttle_duration_sec=0.5)
+        self.publish_tompc_debug(info)
+        return speed, steer
+
+    def publish_tompc_debug(self, info):
+        sn = self.tompc.predicted_sn()
+        xy = self.converter.get_cartesian(sn[:, 0] % self.track_length, sn[:, 1])
+        path = Path()
+        path.header.stamp = self.get_clock().now().to_msg()
+        path.header.frame_id = 'map'
+        for x, y in zip(xy[0], xy[1]):
+            ps = PoseStamped()
+            ps.header = path.header
+            ps.pose.position.x = float(x)
+            ps.pose.position.y = float(y)
+            ps.pose.orientation.w = 1.0
+            path.poses.append(ps)
+        self.tompc_pred_pub.publish(path)
+        self.tompc_status_pub.publish(String(data=json.dumps({
+            "status": info.status, "obstacles": info.n_obstacles, "blocked": info.blocked,
+            "violation": round(info.violation, 4), "degraded": info.degraded,
+            "pure_pursuit": info.pure_pursuit,
+            "obstacle_stop": info.obstacle_stop,
+            "escape": info.escape,
+            "squeeze": info.squeeze,
+            "ks": info.ks,
+            "guard": bool(getattr(info, "guard", False)),
+            "planner_limited": info.planner_limited,
+            "planner_speed": None if np.isnan(info.planner_speed) else round(info.planner_speed, 2),
+            "vis_limited": info.vis_limited,
+            "vis_dist": None if np.isnan(info.vis_dist) else round(info.vis_dist, 2),
+            "vis_speed": None if np.isnan(info.vis_speed) else round(info.vis_speed, 2),
+            "horizon_time": round(info.horizon_time, 3),
+            "sides": {str(k): v for k, v in info.sides.items()}})))
+
     def ftg_cycle(self):
         speed, steer = self.ftg_controller.process_lidar(self.scan.ranges)
         self.get_logger().warning("[STATE MACHINE] FTGONLY!!!")
@@ -616,13 +751,15 @@ class Controller(Node):
             speed, steer = self.pp_cycle()
         elif self.mode == "FTG":
             speed, steer = self.ftg_cycle()
+        elif self.mode == "TOMPC":
+            speed, steer = self.tompc_cycle()
 
         ack_msg = AckermannDriveStamped()
         ack_msg.header.stamp = self.get_clock().now().to_msg()
         ack_msg.header.frame_id = 'base_link'
-        ack_msg.drive.steering_angle = steer
+        ack_msg.drive.steering_angle = float(steer)
         # ack_msg.drive.steering_angle = 0.0
-        ack_msg.drive.speed = speed
+        ack_msg.drive.speed = float(speed)
         # ack_msg.drive.speed = 0.0
         self.drive_pub.publish(ack_msg)
         

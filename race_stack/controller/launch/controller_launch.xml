@@ -1,7 +1,23 @@
 <?xml version="1.0"?>
 <launch>
   <arg name="LU_table" default="NUC2_hangar_pacejka"/>
-  <arg name="mode" default="MAP" description="Mode of operation: MAP / PP / (FTG). methods in brackets have not been implemented"/>
+  <arg name="mode" default="MAP" description="Mode of operation: MAP / PP / TOMPC / (FTG). methods in brackets have not been implemented"/>
+  <!-- TOMPC only: forzaeth_mpc config set and the folder holding its per-car yamls -->
+  <arg name="tompc_racecar_version" default="NUC5"/>
+  <arg name="tompc_floor" default="dubi"/>
+  <arg name="tompc_config_dir" default="" description="FORZAETH_MPC_CONFIG; empty uses the environment"/>
+  <!-- TOMPC only: speed command lead for the drive's speed P loop (0 = off) and the
+       visibility speed limit, see controller/tompc_bridge.py TompcBridgeParams -->
+  <arg name="tompc_speed_lead_kp_up" default="0.0"/>
+  <arg name="tompc_speed_lead_kp_down" default="0.0"/>
+  <arg name="tompc_cap_decel" default="0.0"/>
+  <arg name="tompc_path_band" default="0.0"/>
+  <arg name="tompc_state_latency" default="0.0"/>
+  <arg name="tompc_vis_enabled" default="false"/>
+  <arg name="tompc_vis_decel" default="6.0"/>
+  <arg name="tompc_vis_latency" default="0.4"/>
+  <arg name="tompc_vis_margin" default="1.0"/>
+  <arg name="tompc_vis_max_range" default="10.0"/>
   <arg name="mapping" default="false"/>
   <arg name="param_file" default=""/>
 
@@ -9,6 +25,19 @@
     <param name="mode" value="$(var mode)"/>
     <param name="LU_table" value="$(var LU_table)"/>
     <param name="mapping" value="$(var mapping)"/>
+    <param name="tompc_racecar_version" value="$(var tompc_racecar_version)"/>
+    <param name="tompc_floor" value="$(var tompc_floor)"/>
+    <param name="tompc_config_dir" value="$(var tompc_config_dir)"/>
+    <param name="tompc_speed_lead_kp_up" value="$(var tompc_speed_lead_kp_up)"/>
+    <param name="tompc_speed_lead_kp_down" value="$(var tompc_speed_lead_kp_down)"/>
+    <param name="tompc_cap_decel" value="$(var tompc_cap_decel)"/>
+    <param name="tompc_path_band" value="$(var tompc_path_band)"/>
+    <param name="tompc_state_latency" value="$(var tompc_state_latency)"/>
+    <param name="tompc_vis_enabled" value="$(var tompc_vis_enabled)"/>
+    <param name="tompc_vis_decel" value="$(var tompc_vis_decel)"/>
+    <param name="tompc_vis_latency" value="$(var tompc_vis_latency)"/>
+    <param name="tompc_vis_margin" value="$(var tompc_vis_margin)"/>
+    <param name="tompc_vis_max_range" value="$(var tompc_vis_max_range)"/>
   </node>
 
 </launch>
