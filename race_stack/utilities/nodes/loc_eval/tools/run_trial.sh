@@ -68,9 +68,20 @@ if [ -n "$NOISE" ] && [ "$NOISE" != "off" ]; then
   sleep 2
 fi
 # seed the particle filter at the simulator start pose (= RViz "2D Pose Estimate");
-# -w 2 waits until both the bridge and the PF are listening, or the message is lost
+# -w 2 waits until both the bridge and the PF are listening, or the message is lost.
+# The pose is read from the installed SIM/sim.yaml (final_setting: sx/sy/stheta), so it
+# always matches where the simulator puts the car.
+START_POSE=$(python3 - <<'PY'
+import math, os, yaml
+from ament_index_python.packages import get_package_share_directory
+f = os.path.join(get_package_share_directory('stack_master'), 'config', 'SIM', 'sim.yaml')
+p = yaml.safe_load(open(f))['bridge']['ros__parameters']
+print(p['sx'], p['sy'], math.sin(p['stheta'] / 2), math.cos(p['stheta'] / 2))
+PY
+)
+read SX SY QZ QW <<< "$START_POSE"
 [ "$INIT" = "1" ] && ros2 topic pub --once -w 2 /initialpose geometry_msgs/msg/PoseWithCovarianceStamped \
-  "{header: {frame_id: map}, pose: {pose: {position: {x: 0.5, y: 1.25}, orientation: {z: -0.3428978, w: 0.9393727}}}}" > /dev/null 2>&1
+  "{header: {frame_id: map}, pose: {pose: {position: {x: $SX, y: $SY}, orientation: {z: $QZ, w: $QW}}}}" > /dev/null 2>&1
 sleep 3
 if [ "$EVAL" = "1" ]; then
   ros2 launch loc_eval loc_eval_launch.xml log_dir:="$OUT" tag:="$(basename "$OUT")" map_name:=$MAP > eval.log 2>&1 &
