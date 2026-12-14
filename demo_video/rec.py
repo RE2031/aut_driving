@@ -9,6 +9,16 @@ plays at real speed even if a grab is late. Stops after SECONDS or on SIGINT/SIG
 import argparse, signal, time
 import numpy as np, cv2
 from Xlib import display, X
+import socket
+from Xlib import xauth as _xa
+# 2026-12-14: in a container the hostname differs from the one in the host's Xauthority,
+# so python-xlib finds no cookie. Use the host name stored in the Xauthority file.
+try:
+    _local = [e[1] for e in _xa.Xauthority().entries if e[0] == _xa.FamilyLocal]
+    if _local:
+        socket.gethostname = lambda: _local[0].decode()
+except Exception:
+    pass
 
 W, H = 1920, 1080
 LEFT_W = 1180          # RViz column
