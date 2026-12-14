@@ -50,9 +50,13 @@ bridge:
     num_agent: 1
 
     # ego starting pose on map
-    sx: 0.5
-    sy: 1.25
-    stheta: -0.7
+    # berlin: 0.5 m behind s=0 of global_traj_wpnts_iqp (6.009, -11.030), so the
+    # scorer sees the first finish-line crossing; heading = raceline tangent at this
+    # point (wpnt 483, psi -99.07 deg)
+    # previous (all maps): sx 0.5, sy 1.25, stheta -0.7
+    sx: 6.082
+    sy: -10.535
+    stheta: -1.7291
 
     # opp starting pose on map
     sx1: 2.0
