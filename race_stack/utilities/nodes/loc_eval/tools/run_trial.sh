@@ -111,7 +111,13 @@ start_tspc() {
   ros2 launch tspc_controller tspc.launch.py params:=$TSPC_PARAMS map_name:=$MAP > tspc.log 2>&1 &
   PIDS+=($!)
 }
-if [ "$ORDER" = "obstacles_first" ]; then start_rm; sleep 3; start_tspc
+if [ "$ORDER" = "obstacles_first" ]; then
+  start_rm
+  # the spawner generates its candidate pool before placing anything (3 s on the lab PC, ~10 s
+  # here); a fixed sleep let the car start first and the obstacles appear a few metres ahead
+  for i in $(seq 1 60); do grep -q "lap 0 \[" rm.log 2>/dev/null && break; sleep 0.5; done
+  [ "$SUDDEN" = "1" ] || grep -q "lap 0 \[" rm.log || echo "[warn] obstacles not placed after 30 s" >&2
+  sleep 1; start_tspc
 else start_tspc; sleep 2; start_rm; fi
 
 ( for i in $(seq 1 $((DUR / 5))); do
